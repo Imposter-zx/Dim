@@ -24,7 +24,7 @@ Source (.dim)
 
 The lexer converts source code into a stream of tokens. Key features:
 
-- **Indentation tracking**: Injects `INDENT`/`DEDENT` tokens for Python-style blocks
+- **Indentation tracking**: Injects `INDENT`/`DEDENT` tokens for Python-style blocks (suppressed inside `()`, `[]`, `{}`), with `\r\n`/`\r` normalization and tab detection
 - **Keyword recognition**: Distinguishes keywords from identifiers
 - **Span tracking**: Every token includes source location information
 
@@ -159,9 +159,9 @@ Implements Polonius-inspired borrow checking using loan lifetime analysis.
 
 ### Key Concepts
 
-- **Loans**: Each borrow creates a loan with a lifetime
-- **Paths**: Dereferences and field accesses create paths
-- **Violations**: Detects use-after-move, double mutable borrow
+- **Dataflow & Loans**: Worklist-based forward CFG dataflow with `BlockState` join merging and loan lifetime analysis
+- **Copy vs Move**: Distinguishes `Copy` types (`i32`, `i64`, `f32`, `f64`, `bool`, `Unit`, `Never`, shared `&T`) from move types
+- **Violations**: Detects use-after-move (`E0040`), double/conflicting borrows (`E0041`, `E0042`), dangling borrows (`E0043`), and immutable writes (`E0044`)
 
 ### Liveness Analysis
 
@@ -185,9 +185,13 @@ Generates LLVM IR from MIR.
 | f32 | float |
 | f64 | double |
 | bool | i1 |
-| string | i8* |
+| string | ptr |
 | Unit | void |
 | Tensor[T, n] | <n x float> |
+
+### SSA & Opaque Pointers
+
+`dim_mir_to_llvm.py` emits LLVM opaque pointers (`ptr`), entry-block `alloca` slots with `load`/`store` discipline, and interned global string constants (`@.str.N`).
 
 ### Function Calls
 

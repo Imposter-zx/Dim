@@ -2,7 +2,7 @@
 
 **Dim** is a next-generation, statically-compiled programming language designed to bridge ergonomic developer experience with systems-level control — with **AI/ML**, **memory safety**, and **security** as first-class language features.
 
-> **Status:** v1.0 Production — Fully self-hosting compiler
+> **Status:** Active Prototype (v0.2 Compiler + Interpreter) — Implemented in Python; `bootstrap/` self-hosting is experimental and incomplete.
 
 ---
 
@@ -10,43 +10,44 @@
 
 | Feature                     | Status                                         |
 | --------------------------- | ---------------------------------------------- |
-| Tree-Walking Interpreter    | ✅ Production (`dim_interpreter.py`)           |
-| REPL                        | ✅ Production (`dim_repl.py`)                 |
-| AI `prompt` type            | ✅ Production (`dim_ai.py`)                    |
-| String Interpolation        | ✅ Production (`dim_lexer.py`, `dim_interpreter.py`) |
-| `?` Operator (Result)      | ✅ Production (`dim_parser.py`, `dim_interpreter.py`) |
-| Primitive Methods           | ✅ Production (`dim_interpreter.py`)           |
-| VS Code Extension          | ✅ (`editors/vscode/`)                          |
-| Lexer with INDENT/DEDENT    | ✅ Production (`dim_lexer.py`)                 |
+| Tree-Walking Interpreter    | ✅ Working (`dim_interpreter.py`)              |
+| REPL                        | ✅ Working (`dim_repl.py`)                     |
+| AI `prompt` type            | 🚧 Prototype (`dim_ai.py`, AST + interpreter)  |
+| String Interpolation        | ✅ Working (`dim_lexer.py`, `dim_interpreter.py`) |
+| `?` Operator (Result)      | ✅ Working (`dim_parser.py`, `dim_interpreter.py`) |
+| Primitive Methods           | ✅ Working (`dim_interpreter.py`, `dim_type_checker.py`) |
+| VS Code Extension           | 🚧 Prototype (`editors/vscode/`)               |
+| Lexer with INDENT/DEDENT    | ✅ Working (`dim_lexer.py`)                    |
 | EBNF Grammar                | ✅ Formal spec (`dim_grammar.ebnf`)            |
-| Span-annotated AST          | ✅ v0.5 (`dim_ast.py`)                         |
-| Algebraic Type System       | ✅ (`dim_types.py`)                            |
-| Hindley-Milner Type Checker | ✅ (`dim_type_checker.py`)                     |
-| Structured Diagnostics      | ✅ (`dim_diagnostic.py`)                       |
-| Mid-Level IR (MIR / CFG)    | ✅ (`dim_mir.py`)                              |
-| AST → MIR Lowering          | ✅ (`dim_mir_lowering.py`)                     |
-| Borrow Checker (MIR-level)  | ✅ Polonius-inspired (`dim_borrow_checker.py`) |
-| LLVM IR Codegen             | ✅ (`dim_mir_to_llvm.py`)                      |
-| Module Import Resolution    | ✅ (`dim_module_resolver.py`)                  |
+| Span-annotated AST          | ✅ Working (`dim_ast.py`)                      |
+| Algebraic Type System       | ✅ Working (`dim_types.py`)                    |
+| Hindley-Milner Type Checker | ✅ Working (`dim_type_checker.py`)             |
+| Structured Diagnostics      | ✅ Working (`dim_diagnostic.py`)               |
+| Mid-Level IR (MIR / CFG)    | ✅ Working (`dim_mir.py`)                      |
+| AST → MIR Lowering          | ✅ Working (`dim_mir_lowering.py`)             |
+| Borrow Checker (MIR-level)  | ✅ Dataflow + Copy/Move (`dim_borrow_checker.py`) |
+| LLVM IR Codegen             | ✅ Opaque `ptr` + `alloca` SSA (`dim_mir_to_llvm.py`) |
+| Module Import Resolution    | ✅ Working (`dim_module_resolver.py`)          |
 | First-class `prompt` type   | ✅ AST + type system                           |
-| `actor` / message-passing   | ✅ AST + parser                                |
-| `@tool` decorator           | ✅ Parser + semantic analysis                  |
-| Error handling (try/catch) | ✅ Parser + type checker                       |
-| Closures & lambdas          | ✅ `|x, y| -> expr` syntax                     |
-| Generics & Traits           | ✅ (`dim_type_checker.py`, `dim_types.py`)    |
-| FFI (foreign/use)           | ✅ Parser + type checker                       |
-| Standard library            | ✅ Full working stdlib                         |
-| WASM compilation            | ✅ (`dim_wasm_codegen.py`)                     |
-| Package Manager             | ✅ (`dim_pkg.py`)                              |
-| LSP Server                  | ✅ (`dim_lsp.py`)                              |
-| REPL                        | ✅ (`dim_repl.py`)                             |
-| Debugger                    | ✅ (`dim_debugger.py`)                         |
-| Test Framework              | ✅ (`dim_test.py`)                            |
-| Build System                | ✅ (`dim_build.py`)                            |
-| Macro System                | ✅ (`dim_macro.py`)                            |
-| Memory Management (RC + GC)| ✅ Reference counting + GC                    |
-| Concurrency (Threads/Future)| ✅ Thread pool + async/futures                |
-| Test Suite                  | ✅ 79 tests (`dim_tests.py`)                   |
+| `actor` / message-passing   | 🚧 Parser + AST only                           |
+| `@tool` decorator           | ✅ Parser + semantic capability checks         |
+| Error handling (try/catch)  | ✅ Parser + type checker + MIR lowering        |
+| Closures & lambdas          | ✅ Parser + type checker + MIR lifting         |
+| Generics & Traits           | ✅ Type checker + impl/trait conformance       |
+| FFI (foreign/use)           | 🚧 Parser + type checker                       |
+| Standard library            | 🚧 Partial (`std/*.dim` mostly stubs; C runtime in `runtime/`) |
+| WASM compilation            | 🚧 Prototype (`dim_wasm_codegen.py`, not yet wired in CLI) |
+| Package Manager             | 🚧 Local prototype (`dim_pkg.py`)              |
+| LSP Server                  | 🚧 Prototype (`dim_lsp.py`)                    |
+| Debugger                    | 🚧 Prototype (`dim_debugger.py`)               |
+| Test Framework              | ✅ Working (`dim_test.py`, `tests/`)           |
+| Build System                | ✅ Working (`dim_build.py`)                    |
+| Macro System                | ✅ AST expansion wired in `dim_semantic.py` (`dim_macro.py`) |
+| Security Analysis           | ✅ Taint + capability checks (`dim_security.py`, `dim_semantic.py`) |
+| Memory Management (RC + GC) | 🚧 C runtime (`runtime/dim_runtime.c`)         |
+| Concurrency (Threads/Future)| 🚧 Stubbed/experimental                        |
+| Self-Hosting (`bootstrap/`) | ⚠️ Experimental / incomplete (not self-hosting) |
+| Test Suite                  | ✅ 100 pytest tests (`tests/`) / 78 in `dim_tests.py` |
 
 ---
 
@@ -213,8 +214,9 @@ dim borrow hello.dim
 dim build hello.dim
 
 # Run test suite
-dim test
-dim test --tag lexer   # filter by category
+python dim_cli.py test
+python dim_cli.py test --tag lexer   # filter by category
+python -m pytest -v                  # full pytest suite (100 tests)
 
 # Package manager
 dim pkg init mypkg
@@ -280,7 +282,10 @@ dim/                      — Dim source root
 │   ├── std/file.dim  — File I/O
 │   └── std/json.dim  — JSON utilities
 ├── Tests & Docs
-│   ├── dim_tests.py          — 70 test cases
+│   ├── dim_tests.py          — 78 compiler & interpreter tests
+│   ├── tests/
+│   │   ├── test_dim_suite.py     — pytest bridge for dim_tests.py
+│   │   └── test_borrow_checker.py — 22 MIR borrow checker unit tests
 │   └── examples/             — Example .dim files
 │       ├── functions.dim
 │       ├── control_flow.dim
@@ -314,7 +319,7 @@ dim/                      — Dim source root
 | 5     | AI/LLM engine (typed prompts, model adapters)            | ✅ Done |
 | 6     | Security: taint analysis, capability model, contracts   | ✅ Done |
 | 7     | Tooling: linter, benchmark, documentation generator       | ✅ Done |
-| 8     | Self-hosting (bootstrap/), v1.0                         | ✅ Done |
+| 8     | Self-hosting (bootstrap/), full stdlib, production parity | 🚧 In Progress |
 
 ---
 

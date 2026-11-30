@@ -4,6 +4,17 @@ All notable changes to the Dim programming language compiler will be documented 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed & Improved (P0 / P1 Compiler Maturity)
+- **Test Runner & CI**: Fixed `dim_test.py` syntax error (`def run_all`), added `tests/test_dim_suite.py` pytest bridge, added 22 borrow checker unit tests in `tests/test_borrow_checker.py`, and configured `.github/workflows/ci.yml` (Python 3.11 / 3.12, 100 passing tests).
+- **Lexer & Parser**: Added `\r\n`/`\r` normalization, tab detection, and bracket-depth suppression in `dim_lexer.py`; added `<T>` angle-bracket generics support, `.keyword` member parsing (e.g. `.len`), and stuck-position loop guards in `dim_parser.py`.
+- **Type System & Type Checker**: Added `__hash__` to all `Type` subclasses in `dim_types.py`; rewrote `TypeEnv.substitute`/`unify` with cycle detection; added `StructType`/`EnumType`/`ImplBlock`/trait conformance checking, per-call generic instantiation, member access resolution, and built-in `str`/`list` method inference.
+- **Borrow Checker & MIR Liveness**: Fixed `cfg_liveness` block-ID key mismatch; rewrote `dim_borrow_checker.py` with worklist-based forward CFG dataflow, `BlockState` join merging, `Copy` vs `Move` type distinction, and block renumbering; wired `BorrowChecker` into `dim_build.py`.
+- **LLVM Codegen & C Runtime**: Rewrote `dim_mir_to_llvm.py` to emit valid opaque-pointer (`ptr`) LLVM IR with entry `alloca`/load/store SSA discipline, global string interning, and float instructions; fixed `runtime/dim_runtime.c` `DimRefCounted` flexible array member alignment/bounds, overflow checks, and reentrant `strstr` splitting.
+- **Security & Macros**: Fixed `TaintAnalyzer.apply_sanitizer` in `dim_security.py`, implemented AST macro expansion in `dim_macro.py`, and wired both into `SemanticAnalyzer` (`dim_semantic.py`).
+- **MIR Lowering**: Fixed duplicate `bb0` block IDs (`block_counter` starts at 1) and added lowering for `ImplBlock` methods, `Call` expressions, `MethodCall`s, `MemberAccess`, `IndexAccess`, `StructConstruct`, `EnumVariant`, `ClosureExpr`, `MatchStmt` branches, `IfStmt` `elif` branches, and `TryStmt`/`ThrowStmt`.
+
 ## [1.1.0] - 2026-04-01
 
 ### Added

@@ -2,7 +2,7 @@
 
 I have designed the **Dim** programming language, a high-performance, statically-compiled language that unifies Pythonic ergonomics with C-level systems capabilities and first-class AI support.
 
-**Current Status:** Phase 2 complete — Full compiler pipeline from lexer to LLVM IR codegen implemented, with 35 passing tests.
+**Current Status:** Active prototype — Full compiler pipeline (lexer → parser → semantic/macro/security → HM type checker → MIR → borrow checker → LLVM IR) and tree-walking interpreter implemented, with 100 passing pytest tests (`tests/`) and 78 passing tests in `dim_tests.py`.
 
 ## Key Features Overview
 

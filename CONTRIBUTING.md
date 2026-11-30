@@ -19,7 +19,10 @@ cd Dim
 ### Running Tests
 
 ```bash
-# Run all tests
+# Run full pytest suite (100 tests)
+python -m pytest -v
+
+# Run all built-in tests
 python dim_tests.py
 
 # Run tests by tag
