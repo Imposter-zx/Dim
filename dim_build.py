@@ -147,8 +147,23 @@ fn main() -> unit:
                 sem.diag.flush()
                 return False
 
-            print("  Generating LLVM IR...")
+            print("  Lowering to MIR...")
             module = lower_program(ast)
+
+            print("  Borrow checking...")
+            from dim_borrow_checker import BorrowChecker
+            from dim_diagnostic import DiagnosticBag
+            borrow_ok = True
+            for fn in module.functions:
+                b_diag = DiagnosticBag(source, input_file)
+                BorrowChecker(fn, b_diag).check()
+                if b_diag.has_errors:
+                    b_diag.flush()
+                    borrow_ok = False
+            if not borrow_ok:
+                return False
+
+            print("  Generating LLVM IR...")
 
             platform = opts.get("platform", "windows")
             gen = LLVMGenerator(platform=platform)
@@ -170,7 +185,8 @@ fn main() -> unit:
 
             result = subprocess.run(
                 ["clang", f"-O{opt_level}", "-o", output_file, ll_path, runtime_path],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=120,
             )
@@ -212,7 +228,8 @@ fn main() -> unit:
         print(f"Running {output_exe}...")
 
         result = subprocess.run(
-            [output_exe] + (args or []), capture_output=True, text=True
+            [output_exe] + (args or []),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
 
         if result.stdout:

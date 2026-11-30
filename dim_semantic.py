@@ -10,6 +10,13 @@ from dim_ast import *
 from dim_types import Type, FunctionType, UNIT, UnknownType, resolve_builtin
 from dim_type_checker import TypeChecker, TypeEnv, Symbol
 from dim_diagnostic import DiagnosticBag
+from dim_macro import MacroExpander, register_builtin_macros
+from dim_security import (
+    SecurityPolicy,
+    SecurityAttribute,
+    SecurityLevel,
+    Capability,
+)
 
 
 CAPABILITY_REGISTRY: Dict[str, Set[str]] = {}
@@ -47,26 +54,129 @@ class SemanticAnalyzer:
         self.diag = self.tc.diag
         self._tools: Dict[str, ToolDecorator] = {}
         self._capability_calls: List[tuple] = []
+        self.macro_expander = MacroExpander()
+        register_builtin_macros(self.macro_expander)
+        self.security = SecurityPolicy()
 
     def analyze(self, program: Program) -> bool:
+        program.statements = self.macro_expander.expand_program(program.statements)
         self._register_tools(program)
         self._validate_capabilities(program)
+        self._run_security_analysis(program)
         self.tc.check_program(program)
         return not self.diag.has_errors
 
     def _register_tools(self, program: Program):
+        cap_map = {
+            "NetRead": Capability.NET_READ,
+            "NetWrite": Capability.NET_WRITE,
+            "FileRead": Capability.FILE_READ,
+            "FileWrite": Capability.FILE_WRITE,
+            "EnvRead": Capability.ENV_READ,
+            "Process": Capability.PROCESS_SPAWN,
+            "System": Capability.SYSTEM_CALL,
+            "HttpGet": Capability.NET_READ,
+            "HttpPost": Capability.NET_WRITE,
+        }
         for s in program.statements:
             if isinstance(s, FunctionDef) and s.tool:
                 tool = s.tool
                 self._tools[s.name] = tool
+                granted_caps: Set[Capability] = set()
                 for perm in tool.permissions:
                     cap = perm.split("(")[0]
+                    if cap in cap_map:
+                        granted_caps.add(cap_map[cap])
                     if cap not in self.KNOWN_CAPABILITIES:
                         self.diag.warning(
                             "W0100",
                             f"Unknown capability `{cap}` in @tool `{tool.name}`",
                             tool.span,
                         )
+                if granted_caps:
+                    self.security.capability_checker.add_permission(s.name, granted_caps)
+
+    _TAINT_SINKS: Set[str] = {
+        "sql_query",
+        "exec_shell",
+        "system",
+        "eval",
+        "render_html",
+    }
+
+    def _run_security_analysis(self, program: Program):
+        """Lightweight intra-procedural taint analysis for functions."""
+        for s in program.statements:
+            if isinstance(s, FunctionDef):
+                tainted_vars: Dict[str, SecurityAttribute] = {}
+                self._scan_security_stmts(s.body, tainted_vars)
+
+    def _scan_security_stmts(
+        self, stmts: List[Statement], tainted: Dict[str, SecurityAttribute]
+    ):
+        for stmt in stmts:
+            if isinstance(stmt, LetStmt) and stmt.value is not None:
+                attr = self._expr_security(stmt.value, tainted)
+                if attr is not None:
+                    tainted[stmt.name] = attr
+            elif isinstance(stmt, AssignStmt):
+                if isinstance(stmt.target, Identifier):
+                    attr = self._expr_security(stmt.value, tainted)
+                    if attr is not None:
+                        tainted[stmt.target.name] = attr
+                    else:
+                        tainted.pop(stmt.target.name, None)
+            elif isinstance(stmt, ExprStmt):
+                self._expr_security(stmt.expr, tainted)
+            elif isinstance(stmt, ReturnStmt) and stmt.value is not None:
+                self._expr_security(stmt.value, tainted)
+            elif isinstance(stmt, IfStmt):
+                self._scan_security_stmts(stmt.then_branch, dict(tainted))
+                for _, body in stmt.elif_branches:
+                    self._scan_security_stmts(body, dict(tainted))
+                if stmt.else_branch:
+                    self._scan_security_stmts(stmt.else_branch, dict(tainted))
+            elif isinstance(stmt, WhileStmt):
+                self._scan_security_stmts(stmt.body, dict(tainted))
+            elif isinstance(stmt, ForStmt):
+                self._scan_security_stmts(stmt.body, dict(tainted))
+
+    def _expr_security(
+        self, expr: Expression, tainted: Dict[str, SecurityAttribute]
+    ) -> Optional[SecurityAttribute]:
+        if isinstance(expr, Identifier):
+            return tainted.get(expr.name)
+        if isinstance(expr, Call) and isinstance(expr.callee, Identifier):
+            fn = expr.callee.name
+            arg_attrs = [self._expr_security(a, tainted) for a in expr.args]
+            if fn in self.security.taint_analyzer.taint_sources:
+                return SecurityAttribute(taint_level=SecurityLevel.UNTRUSTED)
+            if fn in self.security.taint_analyzer.sanitize_functions:
+                base = next((a for a in arg_attrs if a is not None), None)
+                if base is not None:
+                    sanitized = SecurityAttribute(
+                        taint_level=base.taint_level,
+                        required_caps=set(base.required_caps),
+                        sanitizers_applied=list(base.sanitizers_applied),
+                    )
+                    return self.security.taint_analyzer.apply_sanitizer(sanitized, fn)
+                return SecurityAttribute(taint_level=SecurityLevel.SANITIZED)
+            if fn in self._TAINT_SINKS:
+                for a in arg_attrs:
+                    if a is not None:
+                        for msg in self.security.taint_analyzer.check_sink(a, fn):
+                            self.diag.warning("W0200", msg, expr.span)
+            for a in arg_attrs:
+                if a is not None and self.security.taint_analyzer.is_tainted(a):
+                    return a
+        elif isinstance(expr, BinaryOp):
+            left = self._expr_security(expr.left, tainted)
+            right = self._expr_security(expr.right, tainted)
+            if left is not None and self.security.taint_analyzer.is_tainted(left):
+                return left
+            if right is not None and self.security.taint_analyzer.is_tainted(right):
+                return right
+        return None
 
     def _validate_capabilities(self, program: Program):
         for s in program.statements:

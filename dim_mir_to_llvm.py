@@ -1,4 +1,4 @@
-# dim_mir_to_llvm.py — MIR to LLVM IR Codegen
+# dim_mir_to_llvm.py — MIR to LLVM IR Codegen (Opaque Pointer + Alloca/SSA)
 from typing import Dict, List, Optional, Any, Tuple, Set
 from dim_mir import (
     MIRModule,
@@ -42,10 +42,12 @@ from dim_types import (
     TensorType,
     PromptType,
     GenericType,
+    RefType,
+    TypeVar,
+    UnknownType,
 )
 
 
-# Mapping from Dim stdlib function names to runtime function names
 STDLIB_RUNTIME_MAP = {
     "print": "dim_runtime_print_i32",
     "println": "dim_runtime_println_str",
@@ -85,57 +87,81 @@ PLATFORM_DATALAYOUTS = {
 class LLVMGenerator:
     def __init__(self, platform: str = "linux"):
         self._output: List[str] = []
-        self._local_names: Dict[int, str] = {}
+        self._globals: List[str] = []
+        self._string_pool: Dict[str, str] = {}
+        self._local_slots: Dict[int, str] = {}
         self._block_names: Dict[int, str] = {}
-        self._const_counter = 0
+        self._tmp_counter = 0
+        self._str_counter = 0
         self._current_fn: Optional[MIRFunction] = None
-        self._stdlib_fn_names: Set[str] = set(STDLIB_RUNTIME_MAP.keys())
         self.platform = platform
         self.triple = PLATFORM_TRIPLES.get(platform, PLATFORM_TRIPLES["linux"])
         self.datalayout = PLATFORM_DATALAYOUTS.get(
             platform, PLATFORM_DATALAYOUTS["linux"]
         )
 
+    def _fresh_tmp(self) -> str:
+        self._tmp_counter += 1
+        return f"%_v{self._tmp_counter}"
+
+    def _intern_string(self, value: str) -> str:
+        if value in self._string_pool:
+            return self._string_pool[value]
+        name = f"@.str.{self._str_counter}"
+        self._str_counter += 1
+        raw = value.encode("utf-8") + b"\x00"
+        escaped = "".join(
+            chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\{b:02X}"
+            for b in raw
+        )
+        self._globals.append(
+            f'{name} = private unnamed_addr constant [{len(raw)} x i8] c"{escaped}", align 1'
+        )
+        self._string_pool[value] = name
+        return name
+
     def generate(self, module: MIRModule) -> str:
-        self._output = [
+        self._output = []
+        self._globals = []
+        self._string_pool.clear()
+        self._str_counter = 0
+
+        fn_body_lines: List[str] = []
+        self._output = fn_body_lines
+
+        for fn in module.functions:
+            self._gen_function_decl(fn)
+        self._output.append("")
+        for fn in module.functions:
+            self._gen_function(fn)
+
+        header = [
             "; Dim-compiled module: " + module.name,
             self.triple,
             self.datalayout,
             "",
             "; Runtime declarations",
-            "; AI/ML runtime",
-            "declare i8* @dim_runtime_prompt_call(i8*, i8*, i1)",
-            "",
-            "; I/O runtime",
+            "declare ptr @dim_runtime_prompt_call(ptr, ptr, i1)",
             "declare void @dim_runtime_print_i32(i32)",
             "declare void @dim_runtime_print_i64(i64)",
             "declare void @dim_runtime_print_f32(float)",
             "declare void @dim_runtime_print_f64(double)",
             "declare void @dim_runtime_print_bool(i8)",
-            "declare void @dim_runtime_print_str(i8*)",
-            "declare void @dim_runtime_println_str(i8*)",
-            "",
-            "; String runtime",
-            "declare i32 @dim_runtime_str_len(i8*)",
-            "declare i8* @dim_runtime_str_concat(i8*, i8*)",
-            "declare i8* @dim_runtime_str_substring(i8*, i32, i32)",
-            "declare i8* @dim_runtime_str_to_upper(i8*)",
-            "declare i8* @dim_runtime_str_to_lower(i8*)",
-            "declare i8* @dim_runtime_str_trim(i8*)",
-            "declare { i8*, i64 } @dim_runtime_str_split(i8*)",
-            "",
-            "; File I/O runtime",
-            "declare i8* @dim_runtime_read_file(i8*)",
-            "declare void @dim_runtime_write_file(i8*, i8*)",
-            "declare i8 @dim_runtime_file_exists(i8*)",
-            "",
-            "; Memory runtime",
-            "declare i8* @dim_alloc(i64)",
-            "declare i8* @dim_alloc_array(i64, i64)",
-            "declare void @dim_dealloc(i8*)",
-            "declare i8* @dim_realloc(i8*, i64)",
-            "",
-            "; Math runtime",
+            "declare void @dim_runtime_print_str(ptr)",
+            "declare void @dim_runtime_println_str(ptr)",
+            "declare i32 @dim_runtime_str_len(ptr)",
+            "declare ptr @dim_runtime_str_concat(ptr, ptr)",
+            "declare ptr @dim_runtime_str_substring(ptr, i32, i32)",
+            "declare ptr @dim_runtime_str_to_upper(ptr)",
+            "declare ptr @dim_runtime_str_to_lower(ptr)",
+            "declare ptr @dim_runtime_str_trim(ptr)",
+            "declare ptr @dim_runtime_read_file(ptr)",
+            "declare void @dim_runtime_write_file(ptr, ptr)",
+            "declare i8 @dim_runtime_file_exists(ptr)",
+            "declare ptr @dim_alloc(i64)",
+            "declare ptr @dim_alloc_array(i64, i64)",
+            "declare void @dim_dealloc(ptr)",
+            "declare ptr @dim_realloc(ptr, i64)",
             "declare i32 @dim_runtime_abs_i32(i32)",
             "declare i32 @dim_runtime_min_i32(i32, i32)",
             "declare i32 @dim_runtime_max_i32(i32, i32)",
@@ -153,78 +179,74 @@ class LLVMGenerator:
             "declare double @dim_runtime_fabs(double)",
             "declare double @dim_runtime_PI()",
             "declare double @dim_runtime_E()",
-            "",
-            "; String operations (extended)",
-            "declare i1 @dim_runtime_str_contains(i8*, i8*)",
-            "declare i1 @dim_runtime_str_starts_with(i8*, i8*)",
-            "declare i1 @dim_runtime_str_ends_with(i8*, i8*)",
-            "declare i32 @dim_runtime_str_index_of(i8*, i8*)",
-            "declare i8* @dim_runtime_str_replace(i8*, i8*, i8*)",
-            "declare i32 @dim_runtime_str_split(i8*, i8*, i8**)",
-            "declare i8* @dim_runtime_str_join(i8**, i32, i8*)",
-            "declare i8* @dim_runtime_str_repeat(i8*, i32)",
-            "",
-            "; Memory management (reference counting)",
-            "declare i8* @dim_alloc_ref(i64)",
-            "declare void @dim_inc_ref(i8*)",
-            "declare void @dim_dec_ref(i8*)",
-            "declare void @dim_gc_register_root(i8*)",
+            "declare i1 @dim_runtime_str_contains(ptr, ptr)",
+            "declare i1 @dim_runtime_str_starts_with(ptr, ptr)",
+            "declare i1 @dim_runtime_str_ends_with(ptr, ptr)",
+            "declare i32 @dim_runtime_str_index_of(ptr, ptr)",
+            "declare ptr @dim_runtime_str_replace(ptr, ptr, ptr)",
+            "declare i32 @dim_runtime_str_split(ptr, ptr, ptr)",
+            "declare ptr @dim_runtime_str_join(ptr, i32, ptr)",
+            "declare ptr @dim_runtime_str_repeat(ptr, i32)",
+            "declare ptr @dim_alloc_ref(i64)",
+            "declare void @dim_inc_ref(ptr)",
+            "declare void @dim_dec_ref(ptr)",
+            "declare void @dim_gc_register_root(ptr)",
             "declare void @dim_gc_collect()",
-            "",
-            "; Concurrency",
             "declare i32 @dim_thread_pool_init(i32)",
-            "declare void @dim_thread_pool_submit(i8* (i8*)*, i8*)",
+            "declare void @dim_thread_pool_submit(ptr, ptr)",
             "declare void @dim_thread_pool_shutdown()",
-            "",
-            "; Async/Futures",
-            "declare i8* @dim_future_new()",
-            "declare void @dim_future_await(i8*)",
-            "declare void @dim_future_resolve(i8*, i8*)",
-            "",
-            "; Panic",
-            "declare void @dim_runtime_panic(i8*)",
+            "declare ptr @dim_future_new()",
+            "declare void @dim_future_await(ptr)",
+            "declare void @dim_future_resolve(ptr, ptr)",
+            "declare void @dim_runtime_panic(ptr)",
             "",
         ]
-        for fn in module.functions:
-            self._gen_function_decl(fn)
-        self._output.append("")
-        for fn in module.functions:
-            self._gen_function(fn)
-        return "\n".join(self._output)
+        if self._globals:
+            header.extend(self._globals)
+            header.append("")
+
+        return "\n".join(header + fn_body_lines)
 
     def _gen_function_decl(self, fn: MIRFunction):
         ret_ll = self._type_to_llvm(fn.return_type)
-        params: List[str] = []
-        for p in fn.params:
-            ll_ty = self._type_to_llvm(p.ty)
-            params.append(ll_ty)
+        params = [self._type_to_llvm(p.ty) for p in fn.params]
         self._output.append(f"declare {ret_ll} @{fn.name}({', '.join(params)})")
 
     def _gen_function(self, fn: MIRFunction):
         self._current_fn = fn
-        self._local_names.clear()
+        self._local_slots.clear()
         self._block_names.clear()
-        self._const_counter = 0
+        self._tmp_counter = 0
 
-        for idx, loc in enumerate(fn.locals):
-            name = loc.name or ("_local_" + str(loc.index))
-            self._local_names[loc.index] = "%" + name
+        for loc in fn.locals:
+            base = loc.name or f"local_{loc.index}"
+            self._local_slots[loc.index] = f"%{base}.slot.{loc.index}"
 
         ret_ll = self._type_to_llvm(fn.return_type)
-        params: List[str] = []
+        param_sig: List[str] = []
+        param_indices = {p.index for p in fn.params}
         for p in fn.params:
-            p_name = self._local_names.get(
-                p.index, "%" + (p.name or ("p" + str(p.index)))
-            )
             ll_ty = self._type_to_llvm(p.ty)
-            params.append(ll_ty + " " + p_name)
+            param_sig.append(f"{ll_ty} %arg.{p.index}")
 
-        self._output.append(f"define {ret_ll} @{fn.name}({', '.join(params)}) {{")
+        self._output.append(f"define {ret_ll} @{fn.name}({', '.join(param_sig)}) {{")
 
         for idx, bb in enumerate(fn.blocks):
-            block_name = "bb" + str(idx)
-            self._block_names[id(bb)] = block_name
-            self._output.append(f"{block_name}:")
+            self._block_names[id(bb)] = f"bb{idx}"
+
+        for idx, bb in enumerate(fn.blocks):
+            self._output.append(f"bb{idx}:")
+            if idx == 0:
+                # Emit allocas for all non-void locals in entry block
+                for loc in fn.locals:
+                    ll_ty = self._type_to_llvm(loc.ty)
+                    if ll_ty != "void":
+                        slot = self._local_slots[loc.index]
+                        self._output.append(f"  {slot} = alloca {ll_ty}")
+                        if loc.index in param_indices:
+                            self._output.append(
+                                f"  store {ll_ty} %arg.{loc.index}, ptr {slot}"
+                            )
 
             for stmt in bb.stmts:
                 self._gen_stmt(stmt)
@@ -234,102 +256,112 @@ class LLVMGenerator:
             elif fn.return_type in (UNIT, None):
                 self._output.append("  ret void")
             else:
-                self._output.append(f"  br label %bb0")
+                self._output.append(f"  ret {ret_ll} zeroinitializer")
 
         self._output.append("}")
         self._output.append("")
 
     def _gen_stmt(self, stmt: MIRStatement):
-        if isinstance(stmt, StorageLive):
-            pass
+        if isinstance(stmt, (StorageLive, StorageDead)):
+            return
 
-        elif isinstance(stmt, StorageDead):
-            pass
-
-        elif isinstance(stmt, Assign):
-            dest_name = self._place_to_llvm(stmt.place)
-            val, val_llty = self._rvalue_to_llvm(stmt.rvalue)
-            if val and dest_name:
-                self._output.append(f"  {dest_name} = {val}")
+        if isinstance(stmt, Assign):
+            dest_llty = self._type_to_llvm(stmt.place.local.ty)
+            if dest_llty == "void":
+                self._rvalue_to_llvm(stmt.rvalue, dest_llty)
+                return
+            slot = self._slot_of(stmt.place)
+            val, val_llty = self._rvalue_to_llvm(stmt.rvalue, dest_llty)
+            if val is not None:
+                self._output.append(f"  store {dest_llty} {val}, ptr {slot}")
 
         elif isinstance(stmt, Borrow):
-            dest_name = self._place_to_llvm(stmt.dest)
-            src_name = self._place_to_llvm(stmt.place)
-            llty = self._type_to_llvm(stmt.place.local.ty)
-            ptr_str = f"  {dest_name} = alloca {llty}"
-            self._output.append(ptr_str)
-            self._output.append(f"  store {llty} {src_name}, ptr {dest_name}")
+            dest_slot = self._slot_of(stmt.dest)
+            src_slot = self._slot_of(stmt.place)
+            self._output.append(f"  store ptr {src_slot}, ptr {dest_slot}")
 
         elif isinstance(stmt, Drop):
-            ptr_name = self._place_to_llvm(stmt.place)
+            slot = self._slot_of(stmt.place)
             llty = self._type_to_llvm(stmt.place.local.ty)
-            self._output.append(f"  ; drop {ptr_name} ({llty})")
+            self._output.append(f"  ; drop {slot} ({llty})")
 
     def _gen_terminator(self, term: Terminator, ret_ty: Any):
         if isinstance(term, Return):
-            if term.value and ret_ty != UNIT:
-                val = self._op_to_llvm(term.value)
-                llty = self._type_to_llvm(getattr(term.value, "ty", None) or ret_ty)
-                self._output.append(f"  ret {llty} {val}")
+            ret_ll = self._type_to_llvm(ret_ty)
+            if term.value and ret_ll != "void":
+                val = self._op_to_llvm(term.value, ret_ll)
+                self._output.append(f"  ret {ret_ll} {val}")
             else:
                 self._output.append("  ret void")
 
         elif isinstance(term, Goto):
-            target = self._block_names.get(term.target, "bb" + str(term.target))
+            target = self._block_names.get(term.target, f"bb{term.target}")
             self._output.append(f"  br label %{target}")
 
         elif isinstance(term, Branch):
-            cond = self._op_to_llvm(term.condition)
-            true_t = self._block_names.get(
-                term.true_target, "bb" + str(term.true_target)
-            )
-            false_t = self._block_names.get(
-                term.false_target, "bb" + str(term.false_target)
-            )
+            cond = self._op_to_llvm(term.condition, "i1")
+            true_t = self._block_names.get(term.true_target, f"bb{term.true_target}")
+            false_t = self._block_names.get(term.false_target, f"bb{term.false_target}")
             self._output.append(f"  br i1 {cond}, label %{true_t}, label %{false_t}")
 
         elif isinstance(term, MIRCall):
-            args_strs = [self._op_to_llvm(a) for a in term.args]
-            args_lltys = [self._type_to_llvm(getattr(a, "ty", None)) for a in term.args]
-            call_sig = ", ".join(f"{t} {v}" for t, v in zip(args_lltys, args_strs))
+            args_parts: List[str] = []
+            for a in term.args:
+                a_ty = self._type_to_llvm(getattr(a, "ty", None))
+                if a_ty == "void":
+                    a_ty = "i32"
+                a_val = self._op_to_llvm(a, a_ty)
+                args_parts.append(f"{a_ty} {a_val}")
+            call_sig = ", ".join(args_parts)
             callee_str = (
                 term.callee
                 if isinstance(term.callee, str)
-                else self._op_to_llvm(term.callee)
+                else self._op_to_llvm(term.callee, "ptr")
             )
             callee_str = STDLIB_RUNTIME_MAP.get(callee_str, callee_str)
-            ret_llty = self._type_to_llvm(term.dest.local.ty) if term.dest else "void"
-            if term.dest:
-                dest_name = self._place_to_llvm(term.dest)
+            ret_llty = (
+                self._type_to_llvm(term.dest.local.ty) if term.dest else "void"
+            )
+            if term.dest and ret_llty != "void":
+                tmp = self._fresh_tmp()
                 self._output.append(
-                    f"  {dest_name} = call {ret_llty} @{callee_str}({call_sig})"
+                    f"  {tmp} = call {ret_llty} @{callee_str}({call_sig})"
+                )
+                self._output.append(
+                    f"  store {ret_llty} {tmp}, ptr {self._slot_of(term.dest)}"
                 )
             else:
-                self._output.append(f"  call {ret_llty} @{callee_str}({call_sig})")
+                self._output.append(f"  call void @{callee_str}({call_sig})")
             next_t = self._block_names.get(
-                id(term.next_block), "bb" + str(term.next_block.id)
+                id(term.next_block), f"bb{term.next_block.id}"
             )
             self._output.append(f"  br label %{next_t}")
 
         elif isinstance(term, PromptCall):
-            input_val = self._op_to_llvm(term.input)
-            llty = self._type_to_llvm(getattr(term.input, "ty", None))
-            self._output.append(f"  ; AI call: {term.prompt_ref}")
-            if term.dest:
-                dest_name = self._place_to_llvm(term.dest)
-                call_str = f"  {dest_name} = call i8* @dim_runtime_prompt_call(i8* null, {llty} {input_val}, i1 {'1' if term.deterministic else '0'})"
-                self._output.append(call_str)
+            in_ty = self._type_to_llvm(getattr(term.input, "ty", None))
+            if in_ty == "void":
+                in_ty = "ptr"
+            input_val = self._op_to_llvm(term.input, in_ty)
+            det = "1" if term.deterministic else "0"
+            if term.dest and self._type_to_llvm(term.dest.local.ty) != "void":
+                tmp = self._fresh_tmp()
+                self._output.append(
+                    f"  {tmp} = call ptr @dim_runtime_prompt_call(ptr null, ptr {input_val}, i1 {det})"
+                )
+                self._output.append(
+                    f"  store ptr {tmp}, ptr {self._slot_of(term.dest)}"
+                )
             else:
                 self._output.append(
-                    f"  call i8* @dim_runtime_prompt_call(i8* null, {llty} {input_val}, i1 {'1' if term.deterministic else '0'})"
+                    f"  call ptr @dim_runtime_prompt_call(ptr null, ptr {input_val}, i1 {det})"
                 )
             next_t = self._block_names.get(
-                id(term.next_block), "bb" + str(term.next_block.id)
+                id(term.next_block), f"bb{term.next_block.id}"
             )
             self._output.append(f"  br label %{next_t}")
 
     def _type_to_llvm(self, ty: Any) -> str:
-        if ty is None:
+        if ty is None or ty == UNIT:
             return "void"
         if ty == I32:
             return "i32"
@@ -342,100 +374,144 @@ class LLVMGenerator:
         if ty == BOOL:
             return "i1"
         if ty == STR:
-            return "i8*"
-        if ty == UNIT:
-            return "void"
-        if isinstance(ty, TensorType):
-            return f"<{len(ty.shape)} x float>"
-        if isinstance(ty, PromptType):
-            return "i8*"
-        if isinstance(ty, GenericType):
             return "ptr"
-        from dim_types import TypeVar
+        if isinstance(ty, TensorType):
+            elem_count = 1
+            for d in ty.shape:
+                elem_count *= d or 1
+            return f"<{elem_count} x float>"
+        if isinstance(ty, (PromptType, GenericType, RefType)):
+            return "ptr"
+        if isinstance(ty, (TypeVar, UnknownType)):
+            return "i32"
+        return "ptr"
 
-        if isinstance(ty, TypeVar):
-            return "void"
-        return "i8*"
+    def _slot_of(self, place: Place) -> str:
+        if place.local.index in self._local_slots:
+            return self._local_slots[place.local.index]
+        name = place.local.name or f"local_{place.local.index}"
+        return f"%{name}.slot.{place.local.index}"
 
-    def _op_to_llvm(self, op: Any) -> str:
+    def _op_to_llvm(self, op: Any, expected_llty: str = "i32") -> str:
         if isinstance(op, ConstOperand):
             if op.value is True:
                 return "1"
             if op.value is False:
                 return "0"
+            if op.value is None:
+                return "null" if expected_llty == "ptr" else "0"
             if isinstance(op.value, str):
-                return f'c"{op.value}\00"'
+                return self._intern_string(op.value)
             if isinstance(op.value, float):
-                import struct
-
-                b = struct.pack("f", op.value)
-                hex_b = b.hex()
-                return f"float({op.value})"
+                return f"{op.value:.6e}"
             if isinstance(op.value, int):
                 return str(op.value)
             return "0"
         if isinstance(op, PlaceOperand):
-            return self._place_to_llvm(op.place)
+            llty = self._type_to_llvm(op.place.local.ty)
+            if llty == "void":
+                return "0"
+            tmp = self._fresh_tmp()
+            slot = self._slot_of(op.place)
+            self._output.append(f"  {tmp} = load {llty}, ptr {slot}")
+            return tmp
         if isinstance(op, BorrowOperand):
-            ptr = self._place_to_llvm(op.place)
-            return f"load {self._type_to_llvm(op.place.local.ty)}, ptr {ptr}"
+            return self._slot_of(op.place)
         return "0"
 
-    def _place_to_llvm(self, place: Place) -> str:
-        if place.local.index in self._local_names:
-            return self._local_names[place.local.index]
-        name = place.local.name or ("_local_" + str(place.local.index))
-        return "%" + name
-
-    def _rvalue_to_llvm(self, rval: Any) -> Tuple[str, str]:
-        from dim_mir import UseRValue, BinOpRValue, UnOpRValue, TensorRValue
-
+    def _rvalue_to_llvm(
+        self, rval: Any, expected_llty: str = "i32"
+    ) -> Tuple[Optional[str], str]:
         if isinstance(rval, UseRValue):
-            return self._op_to_llvm(rval.operand), self._type_to_llvm(
-                getattr(rval.operand, "ty", None)
-            )
+            llty = self._type_to_llvm(getattr(rval.operand, "ty", None))
+            if llty == "void":
+                llty = expected_llty
+            return self._op_to_llvm(rval.operand, llty), llty
 
         if isinstance(rval, BinOpRValue):
             llty = self._type_to_llvm(getattr(rval.left, "ty", None))
-            lval = self._op_to_llvm(rval.left)
-            rval_str = self._op_to_llvm(rval.right)
-            op_map = {
-                "+": f"add {llty} {lval}, {rval_str}",
-                "-": f"sub {llty} {lval}, {rval_str}",
-                "*": f"mul {llty} {lval}, {rval_str}",
-                "/": f"sdiv {llty} {lval}, {rval_str}",
-                "%": f"srem {llty} {lval}, {rval_str}",
-                "==": f"icmp eq {llty} {lval}, {rval_str}",
-                "!=": f"icmp ne {llty} {lval}, {rval_str}",
-                "<": f"icmp slt {llty} {lval}, {rval_str}",
-                ">": f"icmp sgt {llty} {lval}, {rval_str}",
-                "<=": f"icmp sle {llty} {lval}, {rval_str}",
-                ">=": f"icmp sge {llty} {lval}, {rval_str}",
-            }
-            instr = op_map.get(rval.op, f"add {llty} {lval}, {rval_str}")
-            return instr, llty
+            if llty == "void":
+                llty = expected_llty
+            lval = self._op_to_llvm(rval.left, llty)
+            rval_str = self._op_to_llvm(rval.right, llty)
+            is_float = llty in ("float", "double")
+            if is_float:
+                fop_map = {
+                    "+": f"fadd {llty} {lval}, {rval_str}",
+                    "-": f"fsub {llty} {lval}, {rval_str}",
+                    "*": f"fmul {llty} {lval}, {rval_str}",
+                    "/": f"fdiv {llty} {lval}, {rval_str}",
+                    "%": f"frem {llty} {lval}, {rval_str}",
+                    "==": f"fcmp oeq {llty} {lval}, {rval_str}",
+                    "!=": f"fcmp one {llty} {lval}, {rval_str}",
+                    "<": f"fcmp olt {llty} {lval}, {rval_str}",
+                    ">": f"fcmp ogt {llty} {lval}, {rval_str}",
+                    "<=": f"fcmp ole {llty} {lval}, {rval_str}",
+                    ">=": f"fcmp oge {llty} {lval}, {rval_str}",
+                }
+                instr = fop_map.get(rval.op, f"fadd {llty} {lval}, {rval_str}")
+            else:
+                iop_map = {
+                    "+": f"add {llty} {lval}, {rval_str}",
+                    "-": f"sub {llty} {lval}, {rval_str}",
+                    "*": f"mul {llty} {lval}, {rval_str}",
+                    "/": f"sdiv {llty} {lval}, {rval_str}",
+                    "%": f"srem {llty} {lval}, {rval_str}",
+                    "==": f"icmp eq {llty} {lval}, {rval_str}",
+                    "!=": f"icmp ne {llty} {lval}, {rval_str}",
+                    "<": f"icmp slt {llty} {lval}, {rval_str}",
+                    ">": f"icmp sgt {llty} {lval}, {rval_str}",
+                    "<=": f"icmp sle {llty} {lval}, {rval_str}",
+                    ">=": f"icmp sge {llty} {lval}, {rval_str}",
+                    "and": f"and i1 {lval}, {rval_str}",
+                    "or": f"or i1 {lval}, {rval_str}",
+                }
+                instr = iop_map.get(rval.op, f"add {llty} {lval}, {rval_str}")
+            res_ty = "i1" if rval.op in ("==", "!=", "<", ">", "<=", ">=", "and", "or") else llty
+            tmp = self._fresh_tmp()
+            self._output.append(f"  {tmp} = {instr}")
+            return tmp, res_ty
 
         if isinstance(rval, UnOpRValue):
             llty = self._type_to_llvm(getattr(rval.operand, "ty", None))
-            val = self._op_to_llvm(rval.operand)
+            if llty == "void":
+                llty = expected_llty
+            val = self._op_to_llvm(rval.operand, llty)
+            tmp = self._fresh_tmp()
             if rval.op == "-":
-                return f"sub {llty} zeroinitializer, {val}", llty
-            if rval.op in ("not", "!"):
-                return f"xor {llty} {val}, 1", llty
-            return f"{rval.op} {llty} {val}", llty
+                if llty in ("float", "double"):
+                    self._output.append(f"  {tmp} = fneg {llty} {val}")
+                else:
+                    self._output.append(f"  {tmp} = sub {llty} 0, {val}")
+            elif rval.op in ("not", "!"):
+                self._output.append(f"  {tmp} = xor i1 {val}, 1")
+                llty = "i1"
+            else:
+                self._output.append(f"  {tmp} = add {llty} {val}, 0")
+            return tmp, llty
 
         if isinstance(rval, TensorRValue):
             elem_count = 1
             for d in rval.shape:
-                elem_count *= d
-            llty = f"<{elem_count} x float>"
-            return f"zeroinitializer", llty
+                elem_count *= d or 1
+            return "zeroinitializer", f"<{elem_count} x float>"
 
         if isinstance(rval, RuntimeCallRValue):
-            args_strs = [self._op_to_llvm(a) for a in rval.args]
-            args_lltys = [self._type_to_llvm(getattr(a, "ty", None)) for a in rval.args]
-            call_sig = ", ".join(f"{t} {v}" for t, v in zip(args_lltys, args_strs))
+            args_parts: List[str] = []
+            for a in rval.args:
+                a_ty = self._type_to_llvm(getattr(a, "ty", None))
+                if a_ty == "void":
+                    a_ty = "ptr"
+                args_parts.append(f"{a_ty} {self._op_to_llvm(a, a_ty)}")
+            call_sig = ", ".join(args_parts)
             ret_llty = self._type_to_llvm(rval.result_ty)
-            return f"call {ret_llty} @{rval.func_name}({call_sig})", ret_llty
+            if ret_llty == "void":
+                self._output.append(f"  call void @{rval.func_name}({call_sig})")
+                return None, "void"
+            tmp = self._fresh_tmp()
+            self._output.append(
+                f"  {tmp} = call {ret_llty} @{rval.func_name}({call_sig})"
+            )
+            return tmp, ret_llty
 
-        return "undef", "i32"
+        return "zeroinitializer", expected_llty

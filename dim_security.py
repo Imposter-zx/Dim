@@ -84,8 +84,9 @@ class TaintAnalyzer:
     def apply_sanitizer(
         self, attr: SecurityAttribute, sanitizer: str
     ) -> SecurityAttribute:
-        if sanitizer in self.sanitize_functions.get(sanitizer, []):
-            attr.sanitizers_applied.append(sanitizer)
+        if sanitizer in self.sanitize_functions:
+            if sanitizer not in attr.sanitizers_applied:
+                attr.sanitizers_applied.append(sanitizer)
             attr.taint_level = SecurityLevel.SANITIZED
         return attr
 

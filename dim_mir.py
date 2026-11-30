@@ -200,39 +200,109 @@ class MIRModule:
 def cfg_liveness(fn: MIRFunction) -> tuple:
     """
     Simple liveness analysis for MIR basic blocks.
-    Returns (live_in, live_out) dicts: block object id -> set of local indices.
-    """
-    live_in: Dict[int, set] = {id(bb): set() for bb in fn.blocks}
-    live_out: Dict[int, set] = {id(bb): set() for bb in fn.blocks}
+    Returns (live_in, live_out) dicts: bb.id (int) -> set of local indices.
 
-    def block_locals(bb: BasicBlock) -> set:
-        result = set()
+    Uses standard backward dataflow:
+      - use(bb)  = locals read (operands) in this block
+      - def(bb)  = locals written (Assign dest, StorageLive) in this block
+      - live_in[bb]  = use[bb] ∪ (live_out[bb] − def[bb])
+      - live_out[bb] = ∪ { live_in[succ] : succ ∈ successors(bb) }
+    """
+    # Build bb.id → BasicBlock index for fast lookup
+    block_map = {bb.id: bb for bb in fn.blocks}
+
+    # Compute use/def per block
+    use_sets = {}   # type: Dict[int, set]
+    def_sets = {}   # type: Dict[int, set]
+    for bb in fn.blocks:
+        uses = set()   # type: set
+        defs = set()   # type: set
         for s in bb.stmts:
             if isinstance(s, StorageLive):
-                result.add(s.local.index)
+                defs.add(s.local.index)
+            elif isinstance(s, StorageDead):
+                # Reading the local to drop it counts as a use
+                if s.local.index not in defs:
+                    uses.add(s.local.index)
             elif isinstance(s, Assign):
-                if isinstance(s.place, Place):
-                    result.add(s.place.local.index)
-                elif hasattr(s.place, "local"):
-                    result.add(s.place.local.index)
-        return result
+                # Uses from rvalue
+                _collect_rvalue_uses(s.rvalue, uses, defs)
+                # Def of destination
+                defs.add(s.place.local.index)
+            elif isinstance(s, Borrow):
+                # The borrowed place is used
+                if s.place.local.index not in defs:
+                    uses.add(s.place.local.index)
+                # The destination is defined
+                defs.add(s.dest.local.index)
+            elif isinstance(s, Drop):
+                if s.place.local.index not in defs:
+                    uses.add(s.place.local.index)
+        # Terminator uses
+        if bb.terminator:
+            _collect_terminator_uses(bb.terminator, uses, defs)
+        use_sets[bb.id] = uses
+        def_sets[bb.id] = defs
+
+    live_in = {bb.id: set() for bb in fn.blocks}    # type: Dict[int, set]
+    live_out = {bb.id: set() for bb in fn.blocks}   # type: Dict[int, set]
 
     changed = True
     while changed:
         changed = False
-        for bb in fn.blocks:
-            out = set()
+        for bb in reversed(fn.blocks):
+            # live_out = union of live_in of all successors
+            out = set()   # type: set
             for succ_bb in _successors_bb(bb, fn):
-                out |= live_in.get(id(succ_bb), set())
-            live_out[id(bb)] = out
+                out |= live_in.get(succ_bb.id, set())
+            live_out[bb.id] = out
 
-            kill = block_locals(bb)
-            inp = (live_out[id(bb)] - kill) | kill
-            if inp != live_in[id(bb)]:
-                live_in[id(bb)] = inp
+            # live_in = use ∪ (live_out − def)
+            inp = use_sets[bb.id] | (live_out[bb.id] - def_sets[bb.id])
+            if inp != live_in[bb.id]:
+                live_in[bb.id] = inp
                 changed = True
 
     return live_in, live_out
+
+
+def _collect_operand_uses(op, uses, defs):
+    # type: (Operand, set, set) -> None
+    """Add local indices referenced by an operand to `uses` (if not already in `defs`)."""
+    if isinstance(op, PlaceOperand):
+        if op.place.local.index not in defs:
+            uses.add(op.place.local.index)
+    elif isinstance(op, BorrowOperand):
+        if op.place.local.index not in defs:
+            uses.add(op.place.local.index)
+
+
+def _collect_rvalue_uses(rval, uses, defs):
+    # type: (RValue, set, set) -> None
+    if isinstance(rval, UseRValue):
+        _collect_operand_uses(rval.operand, uses, defs)
+    elif isinstance(rval, BinOpRValue):
+        _collect_operand_uses(rval.left, uses, defs)
+        _collect_operand_uses(rval.right, uses, defs)
+    elif isinstance(rval, UnOpRValue):
+        _collect_operand_uses(rval.operand, uses, defs)
+    elif isinstance(rval, RuntimeCallRValue):
+        for arg in rval.args:
+            _collect_operand_uses(arg, uses, defs)
+
+
+def _collect_terminator_uses(term, uses, defs):
+    # type: (Terminator, set, set) -> None
+    if isinstance(term, Return):
+        if term.value:
+            _collect_operand_uses(term.value, uses, defs)
+    elif isinstance(term, Branch):
+        _collect_operand_uses(term.condition, uses, defs)
+    elif isinstance(term, Call):
+        for arg in term.args:
+            _collect_operand_uses(arg, uses, defs)
+    elif isinstance(term, PromptCall):
+        _collect_operand_uses(term.input, uses, defs)
 
 
 def _successors(bb: BasicBlock, fn: MIRFunction) -> List[int]:

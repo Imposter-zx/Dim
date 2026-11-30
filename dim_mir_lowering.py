@@ -26,6 +26,9 @@ from dim_ast import (
     Param,
     TensorExpr,
     ModelCall,
+    ImplBlock,
+    EnumVariant,
+    StructConstruct,
 )
 from dim_types import (
     Type,
@@ -82,19 +85,24 @@ class LoweringPass:
         for s in prog.statements:
             if isinstance(s, FunctionDef):
                 self.functions.append(self.lower_function(s))
+            elif isinstance(s, ImplBlock):
+                for m in s.methods:
+                    m_fn = self.lower_function(m, name_prefix=f"{s.name}__")
+                    self.functions.append(m_fn)
         module.functions = self.functions
         return module
 
-    def lower_function(self, fn: FunctionDef) -> MIRFunction:
+    def lower_function(self, fn: FunctionDef, name_prefix: str = "") -> MIRFunction:
         from dim_types import TypeVar
 
-        ret_ty = fn.resolved_fn_type.return_type
+        resolved_fn = getattr(fn, "resolved_fn_type", None)
+        ret_ty = resolved_fn.return_type if resolved_fn else UNIT
         if isinstance(ret_ty, TypeVar):
             ret_ty = UNIT
-        mir_fn = MIRFunction(fn.name, [], ret_ty)
+        mir_fn = MIRFunction(f"{name_prefix}{fn.name}", [], ret_ty)
         self.current_fn = mir_fn
         self.local_map = {}
-        self.block_counter = 0
+        self.block_counter = 1
         self.temp_counter = 0
         self._loop_stack = []
 
@@ -237,14 +245,49 @@ class LoweringPass:
             bb.terminator = Return(self._to_operand(val, bb))
 
         elif isinstance(stmt, TryStmt):
+            merge_bb = self._new_block()
+            try_bb = self._new_block()
+            bb.terminator = Goto(try_bb.id)
+            mir_fn.blocks.append(try_bb)
+            cur_try = try_bb
             for s in stmt.body:
-                self.lower_stmt(s, bb, mir_fn)
+                cont_b = self.lower_stmt(s, cur_try, mir_fn)
+                if cont_b is not None:
+                    if cont_b not in mir_fn.blocks:
+                        mir_fn.blocks.append(cont_b)
+                    cur_try = cont_b
+            if cur_try.terminator is None:
+                cur_try.terminator = Goto(merge_bb.id)
+            for c in stmt.catches:
+                catch_bb = self._new_block()
+                mir_fn.blocks.append(catch_bb)
+                err_loc = Local(len(mir_fn.locals), c.param, GenericType("Error", []))
+                mir_fn.locals.append(err_loc)
+                mir_fn.locals_map[err_loc.index] = err_loc
+                self.local_map[c.param] = err_loc
+                catch_bb.stmts.append(StorageLive(err_loc))
+                cur_c = catch_bb
+                for s in c.body:
+                    cont_b = self.lower_stmt(s, cur_c, mir_fn)
+                    if cont_b is not None:
+                        if cont_b not in mir_fn.blocks:
+                            mir_fn.blocks.append(cont_b)
+                        cur_c = cont_b
+                if cur_c.terminator is None:
+                    cur_c.terminator = Goto(merge_bb.id)
+            mir_fn.blocks.append(merge_bb)
             if stmt.finally_body:
                 for s in stmt.finally_body:
-                    self.lower_stmt(s, bb, mir_fn)
+                    self.lower_stmt(s, merge_bb, mir_fn)
+            cont = merge_bb
 
         elif isinstance(stmt, ThrowStmt):
-            pass
+            val, _ = self.lower_expr(stmt.expr, bb)
+            op = self._to_operand(val, bb)
+            tmp = self._new_temp(UNIT)
+            bb.stmts.append(StorageLive(tmp))
+            bb.stmts.append(Assign(Place(tmp), RuntimeCallRValue("dim_runtime_throw", [op], UNIT)))
+            bb.terminator = Return(ConstOperand(UNIT, None))
 
         elif isinstance(stmt, ExprStmt):
             _, next_bb = self.lower_expr(stmt.expr, bb)
@@ -275,10 +318,26 @@ class LoweringPass:
 
             if else_bb:
                 mir_fn.blocks.append(else_bb)
+                cur_else = else_bb
+                for elif_cond, elif_body in stmt.elif_branches:
+                    ec, _ = self.lower_expr(elif_cond, cur_else)
+                    ec_op = self._to_operand(ec, cur_else)
+                    e_then = self._new_block()
+                    e_next = self._new_block()
+                    cur_else.terminator = Branch(
+                        ec_op, true_target=e_then.id, false_target=e_next.id
+                    )
+                    mir_fn.blocks.append(e_then)
+                    for s in elif_body:
+                        self.lower_stmt(s, e_then, mir_fn)
+                    if e_then.terminator is None:
+                        e_then.terminator = Goto(merge_bb.id)
+                    mir_fn.blocks.append(e_next)
+                    cur_else = e_next
                 for s in stmt.else_branch or []:
-                    self.lower_stmt(s, else_bb, mir_fn)
-                if else_bb.terminator is None:
-                    else_bb.terminator = Goto(merge_bb.id)
+                    self.lower_stmt(s, cur_else, mir_fn)
+                if cur_else.terminator is None:
+                    cur_else.terminator = Goto(merge_bb.id)
 
             mir_fn.blocks.append(merge_bb)
 
@@ -350,20 +409,37 @@ class LoweringPass:
 
         elif isinstance(stmt, MatchStmt):
             expr_val, _ = self.lower_expr(stmt.expr, bb)
+            expr_op = self._to_operand(expr_val, bb)
             merge_bb = self._new_block()
-            prev_bb = bb
+            check_bb = bb
             for i, arm in enumerate(stmt.arms):
                 arm_bb = self._new_block()
+                is_wildcard = arm.pattern == "_" or i == len(stmt.arms) - 1
+                if is_wildcard:
+                    check_bb.terminator = Goto(arm_bb.id)
+                else:
+                    pat_op = ConstOperand(
+                        getattr(expr_op, "ty", I32),
+                        arm.pattern,
+                    )
+                    cmp_tmp = self._new_temp(BOOL)
+                    check_bb.stmts.append(StorageLive(cmp_tmp))
+                    check_bb.stmts.append(
+                        Assign(Place(cmp_tmp), BinOpRValue(expr_op, "==", pat_op))
+                    )
+                    next_check_bb = self._new_block()
+                    check_bb.terminator = Branch(
+                        PlaceOperand(Place(cmp_tmp)),
+                        true_target=arm_bb.id,
+                        false_target=next_check_bb.id,
+                    )
+                    mir_fn.blocks.append(next_check_bb)
+                    check_bb = next_check_bb
                 mir_fn.blocks.append(arm_bb)
                 for s in arm.body:
                     self.lower_stmt(s, arm_bb, mir_fn)
                 if arm_bb.terminator is None:
                     arm_bb.terminator = Goto(merge_bb.id)
-                if i == 0:
-                    prev_bb.terminator = Goto(arm_bb.id)
-                else:
-                    prev_bb.terminator = Goto(arm_bb.id)
-                prev_bb = arm_bb
             mir_fn.blocks.append(merge_bb)
 
         return cont
@@ -419,11 +495,45 @@ class LoweringPass:
             return UnOpRValue(expr.op, self._to_operand(operand, bb)), None
 
         if isinstance(expr, Call):
-            return Place(self._new_temp(expr.resolved_type or I32)), None
+            args_ops = []
+            for a in expr.args:
+                a_mir, _ = self.lower_expr(a, bb)
+                args_ops.append(self._to_operand(a_mir, bb))
+            fn_name = (
+                expr.callee.name
+                if isinstance(expr.callee, Identifier)
+                else "__dim_unknown_fn"
+            )
+            ret_ty = getattr(expr, "resolved_type", None) or I32
+            temp = self._new_temp(ret_ty)
+            bb.stmts.append(StorageLive(temp))
+            bb.stmts.append(
+                Assign(Place(temp), RuntimeCallRValue(fn_name, args_ops, ret_ty))
+            )
+            return UseRValue(PlaceOperand(Place(temp))), None
 
-        if isinstance(expr, MethodCall) and expr.method == "execute":
-            val, next_bb = self.lower_model_execute(expr, bb)
-            return val, next_bb
+        if isinstance(expr, MethodCall):
+            if expr.method == "execute":
+                val, next_bb = self.lower_model_execute(expr, bb)
+                return val, next_bb
+            recv_val, _ = self.lower_expr(expr.receiver, bb)
+            recv_op = self._to_operand(recv_val, bb)
+            args_ops = [recv_op]
+            for a in expr.args:
+                a_mir, _ = self.lower_expr(a, bb)
+                args_ops.append(self._to_operand(a_mir, bb))
+            recv_ty = getattr(expr.receiver, "resolved_type", None)
+            type_name = getattr(recv_ty, "name", None) or getattr(recv_ty, "kind", None)
+            ret_ty = getattr(expr, "resolved_type", None) or I32
+            fn_name = (
+                f"{type_name}__{expr.method}" if type_name else expr.method
+            )
+            temp = self._new_temp(ret_ty)
+            bb.stmts.append(StorageLive(temp))
+            bb.stmts.append(
+                Assign(Place(temp), RuntimeCallRValue(fn_name, args_ops, ret_ty))
+            )
+            return UseRValue(PlaceOperand(Place(temp))), None
 
         if isinstance(expr, BorrowExpr):
             loc = (
@@ -460,8 +570,8 @@ class LoweringPass:
             return UseRValue(ConstOperand(I32, 0)), None
 
         if isinstance(expr, MemberAccess):
-            obj_ty = self.infer(expr.expr)
-            if hasattr(obj_ty, "name") and obj_ty.name == "str":
+            obj_ty = getattr(expr.expr, "resolved_type", None)
+            if (obj_ty == STR) or (hasattr(obj_ty, "name") and obj_ty.name == "str"):
                 runtime_map = {
                     "len": "dim_runtime_str_len",
                     "upper": "dim_runtime_str_to_upper",
@@ -487,16 +597,100 @@ class LoweringPass:
                         )
                     )
                     return UseRValue(PlaceOperand(Place(temp))), None
+            if isinstance(expr.expr, Identifier):
+                loc = self.local_map.get(expr.expr.name)
+                if loc is not None:
+                    return UseRValue(PlaceOperand(Place(loc, [expr.member]))), None
             return UseRValue(ConstOperand(I32, 0)), None
 
         if isinstance(expr, IndexAccess):
-            return UseRValue(ConstOperand(I32, 0)), None
+            arr_val, _ = self.lower_expr(expr.expr, bb)
+            idx_val, _ = self.lower_expr(expr.index, bb)
+            arr_op = self._to_operand(arr_val, bb)
+            idx_op = self._to_operand(idx_val, bb)
+            elem_ty = getattr(expr, "resolved_type", None) or I32
+            temp = self._new_temp(elem_ty)
+            bb.stmts.append(StorageLive(temp))
+            bb.stmts.append(
+                Assign(
+                    Place(temp),
+                    RuntimeCallRValue("dim_runtime_index", [arr_op, idx_op], elem_ty),
+                )
+            )
+            return UseRValue(PlaceOperand(Place(temp))), None
 
         if isinstance(expr, ClosureExpr):
-            return UseRValue(ConstOperand(I32, 0)), None
+            # Lift closure body to a synthetic top-level MIRFunction
+            closure_name = f"__closure_{len(self.functions)}"
+            saved_fn = self.current_fn
+            saved_locals = self.local_map
+            saved_blk_cnt = self.block_counter
+            saved_tmp_cnt = self.temp_counter
+            saved_loops = self._loop_stack
+
+            c_ret = getattr(expr, "resolved_type", None)
+            ret_ty = c_ret.return_type if isinstance(c_ret, FunctionType) else I32
+            c_fn = MIRFunction(closure_name, [], ret_ty)
+            self.current_fn = c_fn
+            self.local_map = {}
+            self.block_counter = 1
+            self.temp_counter = 0
+            self._loop_stack = []
+            c_bb0 = BasicBlock(0)
+            c_fn.blocks.append(c_bb0)
+            for p in expr.params:
+                p_ty = p.type_ann or I32
+                loc = Local(len(c_fn.locals), p.name, p_ty)
+                c_fn.locals.append(loc)
+                c_fn.locals_map[loc.index] = loc
+                self.local_map[p.name] = loc
+                c_fn.params.append(loc)
+                c_bb0.stmts.append(StorageLive(loc))
+            cur_bb = c_bb0
+            for s in expr.body:
+                cont_b = self.lower_stmt(s, cur_bb, c_fn)
+                if cont_b is not None:
+                    if cont_b not in c_fn.blocks:
+                        c_fn.blocks.append(cont_b)
+                    cur_bb = cont_b
+            if cur_bb.terminator is None:
+                cur_bb.terminator = Return(ConstOperand(ret_ty, None))
+            self.functions.append(c_fn)
+
+            self.current_fn = saved_fn
+            self.local_map = saved_locals
+            self.block_counter = saved_blk_cnt
+            self.temp_counter = saved_tmp_cnt
+            self._loop_stack = saved_loops
+            return UseRValue(ConstOperand(FunctionType([], ret_ty), closure_name)), None
 
         if isinstance(expr, StructConstruct):
-            return UseRValue(ConstOperand(I32, 0)), None
+            sty = getattr(expr, "resolved_type", None) or GenericType(expr.struct_name, [])
+            temp = self._new_temp(sty)
+            bb.stmts.append(StorageLive(temp))
+            for item in expr.args:
+                if isinstance(item, tuple) and len(item) == 2:
+                    fname, fval = item
+                    f_mir, _ = self.lower_expr(fval, bb)
+                    rval = f_mir if f_mir else UseRValue(ConstOperand(I32, 0))
+                    bb.stmts.append(Assign(Place(temp, [fname]), rval))
+            return UseRValue(PlaceOperand(Place(temp))), None
+
+        if isinstance(expr, EnumVariant):
+            ety = getattr(expr, "resolved_type", None) or GenericType(expr.enum_name, [])
+            temp = self._new_temp(ety)
+            bb.stmts.append(StorageLive(temp))
+            bb.stmts.append(
+                Assign(
+                    Place(temp, ["tag"]),
+                    UseRValue(ConstOperand(STR, expr.variant_name)),
+                )
+            )
+            for idx, arg in enumerate(expr.args or []):
+                a_mir, _ = self.lower_expr(arg, bb)
+                rval = a_mir if a_mir else UseRValue(ConstOperand(I32, 0))
+                bb.stmts.append(Assign(Place(temp, [f"_{idx}"]), rval))
+            return UseRValue(PlaceOperand(Place(temp))), None
 
         return UseRValue(ConstOperand(I32, 0)), None
 

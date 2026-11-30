@@ -81,9 +81,10 @@ class Symbol:
 
 
 class TypeEnv:
-    def __init__(self):
+    def __init__(self, diag: Optional[DiagnosticBag] = None):
         self._scopes: List[Dict[str, Symbol]] = [{}]
         self._substitutions: Dict[str, Type] = {}
+        self.diag = diag
 
     def push(self):
         self._scopes.append({})
@@ -101,8 +102,28 @@ class TypeEnv:
         return None
 
     def substitute(self, ty: Type) -> Type:
-        if isinstance(ty, TypeVar):
-            return self._substitutions.get(ty.name, ty)
+        seen: Set[str] = set()
+        while isinstance(ty, TypeVar) and ty.name in self._substitutions:
+            if ty.name in seen:
+                break
+            seen.add(ty.name)
+            ty = self._substitutions[ty.name]
+        if isinstance(ty, FunctionType):
+            return FunctionType(
+                [self.substitute(p) for p in ty.params],
+                self.substitute(ty.return_type),
+                ty.is_async,
+                ty.capabilities,
+                ty.generics,
+            )
+        if isinstance(ty, RefType):
+            return RefType(self.substitute(ty.inner), ty.mutable)
+        if isinstance(ty, GenericType):
+            return GenericType(ty.name, [self.substitute(a) for a in ty.args])
+        if isinstance(ty, TensorType):
+            return TensorType(self.substitute(ty.dtype), ty.shape)
+        if isinstance(ty, FutureType):
+            return FutureType(self.substitute(ty.inner))
         return ty
 
     def unify(self, t1: Type, t2: Type, span: Any = None) -> bool:
@@ -111,13 +132,12 @@ class TypeEnv:
 
         if t1 == t2:
             return True
-        if isinstance(t1, UnknownType):
-            return True
-        if isinstance(t2, UnknownType):
+        if isinstance(t1, UnknownType) or isinstance(t2, UnknownType):
             return True
         if isinstance(t1, TypeVar):
             if self._occurs_in(t1.name, t2):
-                self.diag.error("E0031", "Recursive type detected", span)
+                if self.diag:
+                    self.diag.error("E0031", "Recursive type detected", span)
                 return False
             self._substitutions[t1.name] = t2
             return True
@@ -127,24 +147,37 @@ class TypeEnv:
             return t1 == t2
         if isinstance(t1, FunctionType) and isinstance(t2, FunctionType):
             if len(t1.params) != len(t2.params):
-                self.diag.error("E0032", "Argument count mismatch", span)
+                if self.diag:
+                    self.diag.error("E0032", "Argument count mismatch", span)
                 return False
             for p, q in zip(t1.params, t2.params):
-                self.unify(p, q, span)
-            self.unify(t1.return_type, t2.return_type, span)
-            return True
+                if not self.unify(p, q, span):
+                    return False
+            return self.unify(t1.return_type, t2.return_type, span)
+        if isinstance(t1, GenericType) and isinstance(t2, GenericType):
+            if t1.name != t2.name or len(t1.args) != len(t2.args):
+                return False
+            return all(self.unify(a, b, span) for a, b in zip(t1.args, t2.args))
+        if isinstance(t1, StructType) and isinstance(t2, StructType):
+            return t1.name == t2.name
+        if isinstance(t1, EnumType) and isinstance(t2, EnumType):
+            return t1.name == t2.name
+        if isinstance(t1, FutureType) and isinstance(t2, FutureType):
+            return self.unify(t1.inner, t2.inner, span)
         if isinstance(t1, TensorType) and isinstance(t2, TensorType):
-            self.unify(t1.dtype, t2.dtype, span)
-            return True
+            return self.unify(t1.dtype, t2.dtype, span)
         if isinstance(t1, RefType) and isinstance(t2, RefType):
             if t1.mutable != t2.mutable:
-                self.diag.error("E0030", "Reference mutability mismatch", span)
+                if self.diag:
+                    self.diag.error("E0030", "Reference mutability mismatch", span)
+                return False
             return self.unify(t1.inner, t2.inner, span)
         if isinstance(t1, PromptType) and isinstance(t2, PromptType):
-            return True
+            return t1.name == t2.name
         return False
 
     def _occurs_in(self, var: str, ty: Type) -> bool:
+        ty = self.substitute(ty)
         if isinstance(ty, TypeVar):
             return ty.name == var
         if isinstance(ty, FunctionType):
@@ -153,6 +186,10 @@ class TypeEnv:
             )
         if isinstance(ty, TensorType):
             return self._occurs_in(var, ty.dtype)
+        if isinstance(ty, (RefType, FutureType)):
+            return self._occurs_in(var, ty.inner)
+        if isinstance(ty, GenericType):
+            return any(self._occurs_in(var, a) for a in ty.args)
         return False
 
 
@@ -165,8 +202,8 @@ class TypeChecker:
     ):
         self.source = source
         self.filename = filename
-        self.env = TypeEnv()
         self.diag = DiagnosticBag(source, filename)
+        self.env = TypeEnv(self.diag)
         self._module_resolver = module_resolver
         self._current_fn_return: Optional[Type] = None
         self.current_capabilities: Set[str] = set()
@@ -189,20 +226,81 @@ class TypeChecker:
         self._structs: Dict[str, StructDef] = {}
         self._enums: Dict[str, EnumDef] = {}
         self._traits: Dict[str, TraitDef] = {}
+        self._impl_methods: Dict[str, Dict[str, FunctionType]] = {}
 
     def fresh_var(self) -> TypeVar:
         self._var_counter += 1
         return TypeVar("t" + str(self._var_counter))
 
+    def _subst_generics(self, ty: Type, gen_map: Dict[str, Type]) -> Type:
+        if isinstance(ty, GenericType):
+            if ty.name in gen_map and not ty.args:
+                return gen_map[ty.name]
+            return GenericType(
+                ty.name, [self._subst_generics(a, gen_map) for a in ty.args]
+            )
+        if isinstance(ty, TypeVar) and ty.name in gen_map:
+            return gen_map[ty.name]
+        if isinstance(ty, RefType):
+            return RefType(self._subst_generics(ty.inner, gen_map), ty.mutable)
+        if isinstance(ty, FutureType):
+            return FutureType(self._subst_generics(ty.inner, gen_map))
+        if isinstance(ty, FunctionType):
+            return FunctionType(
+                [self._subst_generics(p, gen_map) for p in ty.params],
+                self._subst_generics(ty.return_type, gen_map),
+                ty.is_async,
+                capabilities=ty.capabilities,
+                generics=ty.generics,
+            )
+        return ty
+
     def resolve_type(self, ty: Optional[Type]) -> Type:
         if ty is None:
             return self.fresh_var()
+        if isinstance(ty, GenericType):
+            resolved_args = [self.resolve_type(a) for a in ty.args]
+            if ty.name in self._structs:
+                sdef = self._structs[ty.name]
+                sym = self.env.lookup(ty.name)
+                if sym and isinstance(sym.ty, StructType):
+                    if not sdef.generics and not resolved_args:
+                        return sym.ty
+                    if sdef.generics and len(resolved_args) == len(sdef.generics):
+                        gmap = dict(zip(sdef.generics, resolved_args))
+                        fields = {
+                            k: self._subst_generics(self.resolve_type(v), gmap)
+                            for k, v in sym.ty.fields.items()
+                        }
+                        return StructType(ty.name, fields)
+            if ty.name in self._enums and not resolved_args:
+                sym = self.env.lookup(ty.name)
+                if sym and isinstance(sym.ty, EnumType):
+                    return sym.ty
+            return GenericType(ty.name, resolved_args)
+        if isinstance(ty, RefType):
+            return RefType(self.resolve_type(ty.inner), ty.mutable)
+        if isinstance(ty, FutureType):
+            return FutureType(self.resolve_type(ty.inner))
         return ty
 
     def check_program(self, prog: Program):
         for s in prog.statements:
-            if isinstance(s, (FunctionDef, PromptDef, StructDef, EnumDef, TraitDef)):
+            if isinstance(s, (StructDef, EnumDef, TraitDef)):
                 self._hoist(s)
+        for s in prog.statements:
+            if isinstance(s, (FunctionDef, PromptDef)):
+                self._hoist(s)
+            elif isinstance(s, ImplBlock):
+                self._hoist_impl(s)
+        # Resolve struct field types after all structs/enums are hoisted
+        for sname, sdef in self._structs.items():
+            sym = self.env.lookup(sname)
+            if sym and isinstance(sym.ty, StructType):
+                sym.ty.fields = {
+                    fname: self.resolve_type(ftype)
+                    for fname, ftype, _ in sdef.fields
+                }
         for s in prog.statements:
             self.check_stmt(s)
 
@@ -242,6 +340,17 @@ class TypeChecker:
                     ps, rt, m.is_async, generics=m.generics
                 )
             self.env.define(Symbol(stmt.name, TraitType(stmt.name, method_sigs)))
+
+    def _hoist_impl(self, stmt: ImplBlock):
+        methods = self._impl_methods.setdefault(stmt.name, {})
+        for m in stmt.methods:
+            ps = [self.resolve_type(p.type_ann) for p in m.params]
+            rt = self.resolve_type(m.return_type)
+            m_ty = FunctionType(
+                ps, rt, m.is_async, capabilities=m.capabilities, generics=m.generics
+            )
+            m.resolved_fn_type = m_ty
+            methods[m.name] = m_ty
 
     def check_stmt(self, stmt: Statement):
         from dim_ast import (
@@ -283,6 +392,46 @@ class TypeChecker:
                         stmt.span or Span(0, 0, 0, 0),
                     )
 
+        elif isinstance(stmt, ImplBlock):
+            if stmt.trait_name:
+                trait_def = self._traits.get(stmt.trait_name)
+                if trait_def is None:
+                    self.diag.error(
+                        "E0020",
+                        f"Undefined trait `{stmt.trait_name}` in impl for `{stmt.name}`",
+                        stmt.span,
+                    )
+                else:
+                    impl_names = {m.name for m in stmt.methods}
+                    for req_m in trait_def.methods:
+                        if req_m.name not in impl_names:
+                            self.diag.error(
+                                "E0035",
+                                f"Missing trait method `{req_m.name}` in `impl {stmt.trait_name} for {stmt.name}`",
+                                stmt.span,
+                            )
+            target_sym = self.env.lookup(stmt.name)
+            self_ty = target_sym.ty if target_sym else GenericType(stmt.name, [])
+            for m in stmt.methods:
+                self.env.push()
+                old_ret = self._current_fn_return
+                old_caps = self.current_capabilities
+                m_ty = getattr(m, "resolved_fn_type", None) or FunctionType(
+                    [self.resolve_type(p.type_ann) for p in m.params],
+                    self.resolve_type(m.return_type),
+                )
+                self._current_fn_return = m_ty.return_type
+                self.current_capabilities = set(m.capabilities)
+                self.env.define(Symbol("self", self_ty, is_mut=True, span=m.span))
+                for p, ty in zip(m.params, m_ty.params):
+                    if p.name != "self":
+                        self.env.define(Symbol(p.name, ty, p.is_mut, p.span))
+                for s in m.body:
+                    self.check_stmt(s)
+                self._current_fn_return = old_ret
+                self.current_capabilities = old_caps
+                self.env.pop()
+
         elif isinstance(stmt, FunctionDef):
             self.env.push()
             old_ret = self._current_fn_return
@@ -317,6 +466,14 @@ class TypeChecker:
 
         elif isinstance(stmt, LetStmt):
             ty = self.infer(stmt.value)
+            if stmt.type_ann is not None:
+                if not self.env.unify(stmt.type_ann, ty, stmt.span):
+                    self.diag.error(
+                        "E0030",
+                        f"Type mismatch in `let {stmt.name}`: expected `{stmt.type_ann}`, got `{ty}`",
+                        stmt.span,
+                    )
+                ty = self.env.substitute(stmt.type_ann)
             self.env.define(Symbol(stmt.name, ty, stmt.is_mut, stmt.span))
 
         elif isinstance(stmt, AssignStmt):
@@ -335,8 +492,11 @@ class TypeChecker:
                         stmt.target.span,
                         hints=["declare with `let mut` to allow mutation"],
                     )
-            if tgt_ty:
-                self.env.unify(tgt_ty, val_ty, stmt.span)
+            if tgt_ty and val_ty != UnknownType():
+                if not self.env.unify(tgt_ty, val_ty, stmt.span):
+                    self.diag.error(
+                        "E0030", f"Cannot assign `{val_ty}` to `{tgt_ty}`", stmt.span
+                    )
 
         elif isinstance(stmt, ReturnStmt):
             if stmt.value:
@@ -346,17 +506,6 @@ class TypeChecker:
 
         elif isinstance(stmt, ExprStmt):
             self.infer(stmt.expr)
-
-        elif isinstance(stmt, AssignStmt):
-            val_ty = self.infer(stmt.value)
-            tgt_ty = (
-                self.infer(stmt.target) if isinstance(stmt.target, Expression) else None
-            )
-            if tgt_ty and val_ty != UnknownType():
-                if not self.env.unify(tgt_ty, val_ty, stmt.span):
-                    self.diag.error(
-                        "E0030", f"Cannot assign `{val_ty}` to `{tgt_ty}`", stmt.span
-                    )
 
         elif isinstance(stmt, IfStmt):
             cond_ty = self.infer(stmt.condition)
@@ -431,15 +580,36 @@ class TypeChecker:
             return UnknownType()
 
         if isinstance(expr, BinaryOp):
-            lt = self.infer(expr.left)
-            rt = self.infer(expr.right)
+            lt = self.env.substitute(self.infer(expr.left))
+            rt = self.env.substitute(self.infer(expr.right))
+            if expr.op in ("and", "or", "&&", "||"):
+                self.env.unify(lt, BOOL, expr.left.span)
+                self.env.unify(rt, BOOL, expr.right.span)
+                return BOOL
+            if expr.op in ("==", "!="):
+                if not self.env.unify(lt, rt, expr.span):
+                    self.diag.error(
+                        "E0030", f"Cannot compare `{lt}` and `{rt}`", expr.span
+                    )
+                return BOOL
+            if expr.op == "+" and (lt == STR or rt == STR):
+                if lt == STR and rt == STR:
+                    return STR
+            if isinstance(lt, UnknownType) or isinstance(rt, UnknownType):
+                return UnknownType()
+            if isinstance(lt, TypeVar) and not isinstance(rt, TypeVar):
+                self.env.unify(lt, rt, expr.span)
+                lt = self.env.substitute(lt)
+            elif isinstance(rt, TypeVar) and not isinstance(lt, TypeVar):
+                self.env.unify(rt, lt, expr.span)
+                rt = self.env.substitute(rt)
             result = numeric_promotion(lt, rt)
             if result is None:
                 self.diag.error(
                     "E0030", f"Cannot apply `{expr.op}` to `{lt}` and `{rt}`", expr.span
                 )
                 return UnknownType()
-            if expr.op in ("==", "!=", "<", ">", "<=", ">="):
+            if expr.op in ("<", ">", "<=", ">="):
                 return BOOL
             return result
 
@@ -499,7 +669,27 @@ class TypeChecker:
         if isinstance(expr, StructConstruct):
             struct_ty = self.env.lookup(expr.struct_name)
             if struct_ty:
-                return struct_ty.ty
+                sty = struct_ty.ty
+                if isinstance(sty, StructType) and expr.args:
+                    for item in expr.args:
+                        if isinstance(item, tuple) and len(item) == 2:
+                            fname, fval = item
+                            val_ty = self.infer(fval)
+                            if fname in sty.fields:
+                                expected_ty = sty.fields[fname]
+                                if not self.env.unify(expected_ty, val_ty, expr.span):
+                                    self.diag.error(
+                                        "E0030",
+                                        f"Field `{fname}` on `{expr.struct_name}`: expected `{expected_ty}`, got `{val_ty}`",
+                                        expr.span,
+                                    )
+                            else:
+                                self.diag.error(
+                                    "E0020",
+                                    f"Struct `{expr.struct_name}` has no field `{fname}`",
+                                    expr.span,
+                                )
+                return sty
             self.diag.error(
                 "E0020", f"Undefined struct `{expr.struct_name}`", expr.span
             )
@@ -529,7 +719,13 @@ class TypeChecker:
             return UnknownType()
 
         if isinstance(expr, MemberAccess):
-            obj_ty = self.infer(expr.expr)
+            obj_ty = self.env.substitute(self.infer(expr.expr))
+            if isinstance(obj_ty, RefType):
+                obj_ty = obj_ty.inner
+            if isinstance(obj_ty, GenericType) and obj_ty.name in self._structs:
+                resolved = self.resolve_type(obj_ty)
+                if isinstance(resolved, StructType):
+                    obj_ty = resolved
             if isinstance(obj_ty, StructType):
                 if expr.member in obj_ty.fields:
                     return obj_ty.fields[expr.member]
@@ -538,7 +734,8 @@ class TypeChecker:
                     f"Struct `{obj_ty.name}` has no field `{expr.member}`",
                     expr.span,
                 )
-            elif isinstance(obj_ty, GenericType) and obj_ty.name == "str":
+                return UnknownType()
+            elif isinstance(obj_ty, GenericType) and obj_ty.name == "str" or obj_ty == STR:
                 if expr.member == "len":
                     return I32
                 elif expr.member in ("upper", "lower", "trim", "strip"):
@@ -580,18 +777,26 @@ class TypeChecker:
                         "E0061", f"Missing capability `{cap}` for this call", expr.span
                     )
 
-            if len(fn_ty.params) != len(expr.args):
+            # Instantiate generic type parameters with fresh TypeVars per call
+            params = fn_ty.params
+            ret_ty = fn_ty.return_type
+            if fn_ty.generics:
+                gen_map = {g: self.fresh_var() for g in fn_ty.generics}
+                params = [self._subst_generics(p, gen_map) for p in params]
+                ret_ty = self._subst_generics(ret_ty, gen_map)
+
+            if len(params) != len(expr.args):
                 self.diag.error(
                     "E0032",
-                    f"Expected {len(fn_ty.params)} arguments, got {len(expr.args)}",
+                    f"Expected {len(params)} arguments, got {len(expr.args)}",
                     expr.span,
                 )
 
-            for arg, param_ty in zip(expr.args, fn_ty.params):
+            for arg, param_ty in zip(expr.args, params):
                 arg_ty = self.infer(arg)
                 self.env.unify(param_ty, arg_ty, expr.span)
 
-            return fn_ty.return_type
+            return self.env.substitute(ret_ty)
 
         if isinstance(fn_ty, TypeVar):
             ret_ty = self.fresh_var()
@@ -603,12 +808,14 @@ class TypeChecker:
         return UnknownType()
 
     def _infer_method_call(self, expr: MethodCall) -> Type:
-        recv_ty = self.infer(expr.receiver)
+        recv_ty = self.env.substitute(self.infer(expr.receiver))
 
         if isinstance(recv_ty, RefType) and expr.method == "deref":
             return recv_ty.inner
 
-        if isinstance(recv_ty, GenericType) and recv_ty.name == "Model":
+        base_ty = recv_ty.inner if isinstance(recv_ty, RefType) else recv_ty
+
+        if isinstance(base_ty, GenericType) and base_ty.name == "Model":
             if expr.method == "execute":
                 if expr.args:
                     p_ty = self.infer(expr.args[0])
@@ -617,4 +824,51 @@ class TypeChecker:
                     return FutureType(self.fresh_var())
                 return FutureType(self.fresh_var())
 
+        # Resolve user-defined impl methods
+        type_name = getattr(base_ty, "name", None) or getattr(base_ty, "kind", None)
+        if type_name and type_name in self._impl_methods:
+            m_ty = self._impl_methods[type_name].get(expr.method)
+            if m_ty is not None:
+                # Filter out leading `self` param if present in method signature
+                expected_params = m_ty.params
+                if len(expected_params) == len(expr.args) + 1:
+                    expected_params = expected_params[1:]
+                if len(expected_params) != len(expr.args):
+                    self.diag.error(
+                        "E0032",
+                        f"Method `{type_name}.{expr.method}` expects {len(expected_params)} args, got {len(expr.args)}",
+                        expr.span,
+                    )
+                for arg, p_ty in zip(expr.args, expected_params):
+                    self.env.unify(p_ty, self.infer(arg), expr.span)
+                return self.env.substitute(m_ty.return_type)
+
+        # Built-in string methods
+        if base_ty == STR or (isinstance(base_ty, GenericType) and base_ty.name == "str"):
+            for a in expr.args:
+                self.infer(a)
+            if expr.method == "len":
+                return I32
+            if expr.method in ("upper", "lower", "trim", "strip", "replace", "to_string"):
+                return STR
+            if expr.method in ("contains", "starts_with", "ends_with", "is_empty"):
+                return BOOL
+            if expr.method == "split":
+                return TensorType(STR, [])
+
+        # Built-in list / TensorType methods
+        if isinstance(base_ty, TensorType) or (isinstance(base_ty, GenericType) and base_ty.name == "list"):
+            for a in expr.args:
+                self.infer(a)
+            if expr.method == "len":
+                return I32
+            if expr.method in ("push", "append", "clear"):
+                return UNIT
+            if expr.method == "is_empty":
+                return BOOL
+            if expr.method == "pop":
+                return base_ty.dtype if isinstance(base_ty, TensorType) else self.fresh_var()
+
+        for a in expr.args:
+            self.infer(a)
         return UnknownType()

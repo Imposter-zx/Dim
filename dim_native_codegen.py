@@ -11,22 +11,35 @@ class NativeCodegen:
         self.output = output
 
     def compile_to_object(self) -> str:
-        obj_file = tempfile.mktemp(suffix=".o")
+        fd, obj_file = tempfile.mkstemp(suffix=".o")
+        os.close(fd)
         result = subprocess.run(
             ["llc", "-filetype=obj", "-o", obj_file, self.ll_file],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         )
         if result.returncode != 0:
+            if os.path.exists(obj_file):
+                os.unlink(obj_file)
             raise RuntimeError(f"llc failed: {result.stderr}")
         return obj_file
 
     def link(self, obj_file: str) -> str:
-        result = subprocess.run(
-            ["gcc", "-o", self.output, obj_file],
-            capture_output=True,
-            text=True,
+        runtime_c = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "runtime", "dim_runtime.c"
         )
+        cmd = ["gcc", "-o", self.output, obj_file]
+        if os.path.exists(runtime_c):
+            cmd.extend([runtime_c, "-lm"])
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        if os.path.exists(obj_file):
+            os.unlink(obj_file)
         if result.returncode != 0:
             raise RuntimeError(f"link failed: {result.stderr}")
         return self.output

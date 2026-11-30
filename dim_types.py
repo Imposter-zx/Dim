@@ -73,6 +73,10 @@ class FunctionType(Type):
         )
 
 
+    def __hash__(self):
+        return hash(("FunctionType", tuple(self.params), self.return_type, self.is_async))
+
+
 @dataclass
 class TensorType(Type):
     dtype: Type
@@ -140,6 +144,10 @@ class GenericType(Type):
         return self.name + "[" + args_str + "]"
 
 
+    def __hash__(self):
+        return hash(("GenericType", self.name, tuple(self.args)))
+
+
 @dataclass
 class RefType(Type):
     inner: Type
@@ -161,6 +169,9 @@ class StructType(Type):
     def __repr__(self):
         return self.name
 
+    def __hash__(self):
+        return hash(("StructType", self.name))
+
 
 @dataclass
 class EnumType(Type):
@@ -169,6 +180,9 @@ class EnumType(Type):
 
     def __repr__(self):
         return self.name
+
+    def __hash__(self):
+        return hash(("EnumType", self.name))
 
 
 @dataclass
@@ -179,6 +193,9 @@ class TraitType(Type):
     def __repr__(self):
         return "trait " + self.name
 
+    def __hash__(self):
+        return hash(("TraitType", self.name))
+
 
 @dataclass
 class FutureType(Type):
@@ -187,11 +204,17 @@ class FutureType(Type):
     def __repr__(self):
         return "Future[" + repr(self.inner) + "]"
 
+    def __hash__(self):
+        return hash(("FutureType", self.inner))
+
 
 @dataclass
 class UnknownType(Type):
     def __repr__(self):
         return "?"
+
+    def __hash__(self):
+        return hash("UnknownType")
 
 
 BUILTIN_TYPES = {

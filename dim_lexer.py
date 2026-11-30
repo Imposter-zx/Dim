@@ -51,11 +51,12 @@ class Lexer:
         Main entry point.  Returns a flat list of Token objects with
         INDENT/DEDENT/NEWLINE tokens injected for block structure.
         """
-        lines = self.source.split("\n")
+        lines = self.source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         # We process line-by-line to handle indentation, then lex each line.
         self.pos = 0
         self.line = 1
         self.col = 1
+        self._bracket_depth = 0
 
         for raw_line in lines:
             self._process_line(raw_line)
@@ -89,55 +90,72 @@ class Lexer:
             self.col = 1
             return
 
-        # ── Indentation handling ──────────────────────────────────────────────
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        prev = self.indent_stack[-1]
-
-        if indent > prev:
-            self.indent_stack.append(indent)
-            self.tokens.append(
-                Token(
-                    TokenType.INDENT,
-                    None,
-                    Span(self.filename, self.line, 1, self.line, indent + 1),
-                )
+        # ── Indentation handling (suppressed inside (), [], {}) ───────────────
+        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in leading:
+            self.diag.error(
+                "E0001",
+                "Tabs are not allowed in indentation; use spaces",
+                Span(self.filename, self.line, 1, self.line, len(leading) + 1),
             )
-        elif indent < prev:
-            while indent < self.indent_stack[-1]:
-                self.indent_stack.pop()
+            leading = leading.replace("\t", "    ")
+        indent = len(leading)
+
+        if self._bracket_depth == 0:
+            prev = self.indent_stack[-1]
+
+            if indent > prev:
+                self.indent_stack.append(indent)
                 self.tokens.append(
                     Token(
-                        TokenType.DEDENT,
+                        TokenType.INDENT,
                         None,
                         Span(self.filename, self.line, 1, self.line, indent + 1),
                     )
                 )
-            if indent != self.indent_stack[-1]:
-                self.diag.error(
-                    "E0001",
-                    f"Inconsistent indentation: {indent} spaces, expected {self.indent_stack[-1]}",
-                    Span(self.filename, self.line, 1, self.line, indent + 1),
-                )
+            elif indent < prev:
+                while indent < self.indent_stack[-1]:
+                    self.indent_stack.pop()
+                    self.tokens.append(
+                        Token(
+                            TokenType.DEDENT,
+                            None,
+                            Span(self.filename, self.line, 1, self.line, indent + 1),
+                        )
+                    )
+                if indent != self.indent_stack[-1]:
+                    self.diag.error(
+                        "E0001",
+                        f"Inconsistent indentation: {indent} spaces, expected {self.indent_stack[-1]}",
+                        Span(self.filename, self.line, 1, self.line, indent + 1),
+                    )
 
         # ── Tokenise content ─────────────────────────────────────────────────
         # Temporarily redirect to a sub-lexer scoped to this line
         sub = _LineLexer(
-            raw_line.lstrip(), self.filename, self.line, indent + 1, self.diag
+            raw_line.lstrip(" \t"), self.filename, self.line, indent + 1, self.diag
         )
-        self.tokens.extend(sub.lex())
-        self.tokens.append(
-            Token(
-                TokenType.NEWLINE,
-                None,
-                Span(
-                    self.filename,
-                    self.line,
-                    len(raw_line) + 1,
-                    self.line,
-                    len(raw_line) + 1,
-                ),
+        line_tokens = sub.lex()
+        for t in line_tokens:
+            if t.kind in (TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE):
+                self._bracket_depth += 1
+            elif t.kind in (TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE):
+                self._bracket_depth = max(0, self._bracket_depth - 1)
+        self.tokens.extend(line_tokens)
+        if self._bracket_depth == 0:
+            self.tokens.append(
+                Token(
+                    TokenType.NEWLINE,
+                    None,
+                    Span(
+                        self.filename,
+                        self.line,
+                        len(raw_line) + 1,
+                        self.line,
+                        len(raw_line) + 1,
+                    ),
+                )
             )
-        )
         self.line += 1
         self.col = 1
 

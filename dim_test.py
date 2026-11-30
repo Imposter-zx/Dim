@@ -161,7 +161,7 @@ class TestRunner:
             print(f"\n   error: {e}")
             return False
 
-    fn run_all(self, filter_name: Optional[str] = None) -> bool:
+    def run_all(self, filter_name: Optional[str] = None) -> bool:
         return self.run_tests(filter_name)
 
 

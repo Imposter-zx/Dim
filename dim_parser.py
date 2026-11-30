@@ -230,11 +230,16 @@ class Parser:
         body: List[Statement] = []
         while not self._check(TokenType.DEDENT) and not self._check(TokenType.EOF):
             self._skip_newlines()
-            if self._check(TokenType.DEDENT):
+            if self._check(TokenType.DEDENT) or self._check(TokenType.EOF):
                 break
+            before = self.pos
             s = self._parse_statement()
             if s:
                 body.append(s)
+            if self.pos == before:
+                self._synchronize()
+                if self.pos == before:
+                    self._advance()
         self._match(TokenType.DEDENT)
         return body
 
@@ -508,13 +513,18 @@ class Parser:
         fields: List[Tuple] = []
         while not self._check(TokenType.DEDENT) and not self._check(TokenType.EOF):
             self._skip_newlines()
-            if self._check(TokenType.DEDENT):
+            if self._check(TokenType.DEDENT) or self._check(TokenType.EOF):
                 break
+            before = self.pos
             fname = self._expect(TokenType.IDENTIFIER).value
             self._expect(TokenType.COLON)
             ftype = self._parse_type()
             fields.append((fname, ftype, False))
             self._skip_newlines()
+            if self.pos == before:
+                self._synchronize()
+                if self.pos == before:
+                    self._advance()
         self._match(TokenType.DEDENT)
         return StructDef(name, fields, generics, span=self._end_span(start))
 
@@ -530,13 +540,14 @@ class Parser:
         variants: List[Tuple] = []
         while not self._check(TokenType.DEDENT) and not self._check(TokenType.EOF):
             self._skip_newlines()
-            if self._check(TokenType.DEDENT):
+            if self._check(TokenType.DEDENT) or self._check(TokenType.EOF):
                 break
+            before = self.pos
             vname = self._expect(TokenType.IDENTIFIER).value
             vtypes = []
             if self._check(TokenType.LPAREN):
                 self._advance()
-                while not self._check(TokenType.RPAREN):
+                while not self._check(TokenType.RPAREN) and not self._check(TokenType.EOF):
                     if self._check(TokenType.IDENTIFIER):
                         var_name = self._advance().value
                         if self._check(TokenType.COLON):
@@ -551,6 +562,10 @@ class Parser:
                 self._expect(TokenType.RPAREN)
             variants.append((vname, vtypes or None))
             self._skip_newlines()
+            if self.pos == before:
+                self._synchronize()
+                if self.pos == before:
+                    self._advance()
         self._match(TokenType.DEDENT)
         return EnumDef(name, variants, generics, span=self._end_span(start))
 
@@ -713,13 +728,20 @@ class Parser:
 
     def _parse_generic_params(self) -> List[str]:
         params: List[str] = []
-        if self._check(TokenType.LBRACKET):
+        if self._check(TokenType.LBRACKET) or self._check(TokenType.LT):
+            close_tok = TokenType.RBRACKET if self._check(TokenType.LBRACKET) else TokenType.GT
             self._advance()
-            while not self._check(TokenType.RBRACKET):
+            while not self._check(close_tok) and not self._check(TokenType.EOF):
+                before = self.pos
                 params.append(self._expect(TokenType.IDENTIFIER).value)
+                if self._check(TokenType.COLON):
+                    self._advance()
+                    self._parse_type()
                 if not self._match(TokenType.COMMA):
                     break
-            self._expect(TokenType.RBRACKET)
+                if self.pos == before:
+                    self._advance()
+            self._expect(close_tok)
         return params
 
     # ── Type parsing ──────────────────────────────────────────────────────────
@@ -910,7 +932,13 @@ class Parser:
                     expr = EnumVariant(expr.name, member, [], span=expr.span)
             elif self._check(TokenType.DOT):
                 self._advance()
-                member = self._expect(TokenType.IDENTIFIER).value
+                cur_tok = self._peek()
+                if cur_tok.kind == TokenType.IDENTIFIER or (
+                    isinstance(cur_tok.value, str) and cur_tok.value.isidentifier()
+                ):
+                    member = self._advance().value
+                else:
+                    member = self._expect(TokenType.IDENTIFIER).value
                 if isinstance(expr, Identifier) and expr.name in self._enum_names:
                     if self._check(TokenType.LPAREN):
                         self._advance()

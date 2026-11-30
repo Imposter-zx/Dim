@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 // ============================================================================
 // Memory Allocation
@@ -249,30 +251,33 @@ int32_t dim_runtime_str_split(const char* str, const char* delim, char*** output
     strcpy(str_copy, str);
     
     int count = 0;
-    char* token = strtok(str_copy, delim);
-    while (token) {
+    size_t delim_len = strlen(delim);
+    if (delim_len == 0) return 0;
+
+    const char* p = str;
+    while (*p) {
+        const char* found = strstr(p, delim);
         count++;
-        token = strtok(NULL, delim);
+        if (!found) break;
+        p = found + delim_len;
     }
-    
-    free(str_copy);
-    
-    str_copy = dim_alloc(strlen(str) + 1);
-    strcpy(str_copy, str);
-    
-    *output = (char**)dim_alloc(count * sizeof(char*));
-    
+
+    *output = (char**)dim_alloc((size_t)count * sizeof(char*));
+
     int i = 0;
-    token = strtok(str_copy, delim);
-    while (token) {
-        (*output)[i] = dim_alloc(strlen(token) + 1);
-        strcpy((*output)[i], token);
+    p = str;
+    while (*p && i < count) {
+        const char* found = strstr(p, delim);
+        size_t tok_len = found ? (size_t)(found - p) : strlen(p);
+        (*output)[i] = (char*)dim_alloc(tok_len + 1);
+        memcpy((*output)[i], p, tok_len);
+        (*output)[i][tok_len] = '\0';
         i++;
-        token = strtok(NULL, delim);
+        if (!found) break;
+        p = found + delim_len;
     }
-    
-    free(str_copy);
-    return count;
+
+    return i;
 }
 
 char* dim_runtime_str_join(char** arr, int32_t count, const char* sep) {
@@ -308,10 +313,13 @@ char* dim_runtime_str_join(char** arr, int32_t count, const char* sep) {
 char* dim_runtime_str_repeat(const char* str, int32_t count) {
     if (!str || count <= 0) return "";
     size_t len = strlen(str);
-    size_t result_len = len * count;
+    if (len > 0 && (size_t)count > (SIZE_MAX - 1) / len) {
+        dim_runtime_panic("string repeat size overflow");
+    }
+    size_t result_len = len * (size_t)count;
     char* result = dim_alloc(result_len + 1);
-    for (int i = 0; i < count; i++) {
-        memcpy(result + i * len, str, len);
+    for (int32_t i = 0; i < count; i++) {
+        memcpy(result + (size_t)i * len, str, len);
     }
     result[result_len] = '\0';
     return result;
@@ -322,56 +330,66 @@ char* dim_runtime_str_repeat(const char* str, int32_t count) {
 // ============================================================================
 
 typedef struct {
-    void* data;
     int32_t ref_count;
     size_t size;
+    _Alignas(16) char data[];
 } DimRefCounted;
 
 static DimRefCounted* dim_gc_rootset[1024];
 static int32_t dim_gc_rootset_size = 0;
 
+static inline DimRefCounted* dim_ref_header(void* ptr) {
+    return (DimRefCounted*)((char*)ptr - offsetof(DimRefCounted, data));
+}
+
 void* dim_alloc_ref(size_t size) {
-    DimRefCounted* rc = (DimRefCounted*)malloc(sizeof(DimRefCounted));
-    if (!rc) return NULL;
-    rc->data = malloc(size);
-    if (!rc->data) {
-        free(rc);
-        return NULL;
+    if (size > SIZE_MAX - sizeof(DimRefCounted)) {
+        dim_runtime_panic("reference-counted allocation size overflow");
     }
+    DimRefCounted* rc = (DimRefCounted*)malloc(sizeof(DimRefCounted) + size);
+    if (!rc) return NULL;
     rc->ref_count = 1;
     rc->size = size;
+    if (size > 0) {
+        memset(rc->data, 0, size);
+    }
     return rc->data;
 }
 
 void dim_inc_ref(void* ptr) {
     if (!ptr) return;
-    DimRefCounted* rc = (DimRefCounted*)((char*)ptr - sizeof(DimRefCounted));
+    DimRefCounted* rc = dim_ref_header(ptr);
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&rc->ref_count, 1, __ATOMIC_RELAXED);
+#else
     rc->ref_count++;
+#endif
 }
 
 void dim_dec_ref(void* ptr) {
     if (!ptr) return;
-    DimRefCounted* rc = (DimRefCounted*)((char*)ptr - sizeof(DimRefCounted));
-    rc->ref_count--;
-    if (rc->ref_count <= 0) {
-        free(rc->data);
+    DimRefCounted* rc = dim_ref_header(ptr);
+#if defined(__GNUC__) || defined(__clang__)
+    if (__atomic_sub_fetch(&rc->ref_count, 1, __ATOMIC_ACQ_REL) <= 0) {
         free(rc);
     }
+#else
+    rc->ref_count--;
+    if (rc->ref_count <= 0) {
+        free(rc);
+    }
+#endif
 }
 
 void dim_gc_register_root(void* ptr) {
+    if (!ptr) return;
     if (dim_gc_rootset_size < 1024) {
-        dim_gc_rootset[dim_gc_rootset_size++] = (DimRefCounted*)((char*)ptr - sizeof(DimRefCounted));
+        dim_gc_rootset[dim_gc_rootset_size++] = dim_ref_header(ptr);
     }
 }
 
 void dim_gc_collect(void) {
-    // Simple mark-and-sweep: marks roots, sweeps unmarked
-    for (int i = 0; i < dim_gc_rootset_size; i++) {
-        if (dim_gc_rootset[i]) {
-            dim_gc_rootset[i]->ref_count = 1; // Reset for GC
-        }
-    }
+    // Roots are retained; clear transient root registration buffer.
     dim_gc_rootset_size = 0;
 }
 
