@@ -153,9 +153,9 @@ class LoweringPass:
         self.block_counter += 1
         return bb
 
-    def _new_temp(self, ty: Type) -> Local:
+    def _new_temp(self, ty: Type, mut: Mutability = Mutability.Not) -> Local:
         mir_fn = self.current_fn
-        loc = Local(len(mir_fn.locals), f"_t{self.temp_counter}", ty)
+        loc = Local(len(mir_fn.locals), f"_t{self.temp_counter}", ty, mut)
         self.temp_counter += 1
         mir_fn.locals.append(loc)
         mir_fn.locals_map[loc.index] = loc
@@ -666,7 +666,7 @@ class LoweringPass:
 
         if isinstance(expr, StructConstruct):
             sty = getattr(expr, "resolved_type", None) or GenericType(expr.struct_name, [])
-            temp = self._new_temp(sty)
+            temp = self._new_temp(sty, Mutability.Mut)
             bb.stmts.append(StorageLive(temp))
             for item in expr.args:
                 if isinstance(item, tuple) and len(item) == 2:
@@ -678,7 +678,7 @@ class LoweringPass:
 
         if isinstance(expr, EnumVariant):
             ety = getattr(expr, "resolved_type", None) or GenericType(expr.enum_name, [])
-            temp = self._new_temp(ety)
+            temp = self._new_temp(ety, Mutability.Mut)
             bb.stmts.append(StorageLive(temp))
             bb.stmts.append(
                 Assign(

@@ -47,7 +47,7 @@
 | Memory Management (RC + GC) | 🚧 C runtime (`runtime/dim_runtime.c`)         |
 | Concurrency (Threads/Future)| 🚧 Stubbed/experimental                        |
 | Self-Hosting (`bootstrap/`) | ⚠️ Experimental / incomplete (not self-hosting) |
-| Test Suite                  | ✅ 100 pytest tests (`tests/`) / 78 in `dim_tests.py` |
+| Test Suite                  | ✅ 115 pytest tests (`tests/`) / 78 in `dim_tests.py` |
 
 ---
 
@@ -216,7 +216,7 @@ dim build hello.dim
 # Run test suite
 python dim_cli.py test
 python dim_cli.py test --tag lexer   # filter by category
-python -m pytest -v                  # full pytest suite (100 tests)
+python -m pytest -v                  # full pytest suite (115 tests)
 
 # Package manager
 dim pkg init mypkg

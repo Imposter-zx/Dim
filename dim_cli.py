@@ -5,7 +5,17 @@
 
 import sys
 import os
+import io
 import argparse
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+elif hasattr(sys.stdout, "buffer"):
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+elif hasattr(sys.stderr, "buffer"):
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 
 def _load_file(path: str) -> str:
@@ -115,9 +125,9 @@ def cmd_borrow(args):
         diag = DiagnosticBag(source, args.file)
         checker = BorrowChecker(fn, diag)
         checker.check()
-        diag.flush(color=not args.no_color)
         if diag.has_errors:
             all_ok = False
+        diag.flush(color=not args.no_color)
     if all_ok:
         print("[PASS] Borrow check passed.")
     else:
@@ -161,16 +171,18 @@ def cmd_build(args):
         diag = DiagnosticBag(source, args.file)
         checker = BorrowChecker(fn, diag)
         checker.check()
-        diag.flush(color=not args.no_color)
         if diag.has_errors:
             all_ok = False
+        diag.flush(color=not args.no_color)
     if not all_ok:
         sys.exit(1)
 
     print("[5/5] Generating LLVM IR...")
     from dim_mir_to_llvm import LLVMGenerator
 
-    gen = LLVMGenerator()
+    wasm = getattr(args, "wasm", False)
+    platform = "wasm32" if wasm else "windows" if os.name == "nt" else "linux"
+    gen = LLVMGenerator(platform=platform)
     llvm_ir = gen.generate(module)
     print(f"  LLVM IR generated ({len(llvm_ir)} bytes)")
 
@@ -178,13 +190,20 @@ def cmd_build(args):
         output = args.output
     else:
         base = os.path.splitext(os.path.basename(args.file))[0]
-        output = base + ".ll"
+        output = base + (".wasm.ll" if wasm else ".ll")
 
     with open(output, "w") as f:
         f.write(llvm_ir)
     print(f"  LLVM IR written to {output}")
 
     print("\n[PASS] Build succeeded for " + args.file)
+
+    if wasm:
+        from dim_wasm_codegen import generate_wasm
+        wasm_out = output.replace(".wasm.ll", ".wasm").replace(".ll", ".wasm")
+        res = generate_wasm(module, wasm_out)
+        if res:
+            print(f"  WASM binary: {res}")
 
     native = getattr(args, "native", False)
     if native:
@@ -356,6 +375,9 @@ def main():
     p_build.add_argument("-o", "--output", default=None, help="Output file")
     p_build.add_argument(
         "--native", action="store_true", help="Generate native binary (requires LLVM)"
+    )
+    p_build.add_argument(
+        "--wasm", action="store_true", help="Generate WebAssembly LLVM IR / .wasm"
     )
     p_build.set_defaults(func=cmd_build)
 

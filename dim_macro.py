@@ -112,7 +112,7 @@ class MacroExpander:
                     )
                     return Call(
                         callee=Identifier("panic", span=expr.span),
-                        args=[Literal(msg, "str", span=expr.span)],
+                        args=[Literal(msg, span=expr.span)],
                         span=expr.span,
                     )
                 if name == "debug" and len(expr.args) == 1:

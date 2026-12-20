@@ -2,8 +2,15 @@
 #
 # A tree-walking interpreter that evaluates Dim code directly without compilation.
 
-from typing import Dict, List, Any, Optional, Callable
+from typing import Dict, List, Any, Optional, Callable, Tuple
 from dataclasses import dataclass, field
+import os
+import json as _py_json
+import math as _py_math
+import hashlib as _py_hashlib
+import hmac as _py_hmac
+import base64 as _py_base64
+import shutil as _py_shutil
 from dim_lexer import Lexer
 from dim_parser import Parser
 from dim_ast import *
@@ -44,8 +51,34 @@ class FunctionValue(RuntimeValue):
 @dataclass
 class ClosureValue(RuntimeValue):
     params: List[str]
-    body: Expression
+    body: List[Statement]
     env: "Environment"
+
+
+@dataclass
+class ActorValue(RuntimeValue):
+    name: str
+    state: Dict[str, RuntimeValue]
+    handlers: Dict[str, FunctionValue]
+
+
+@dataclass
+class ModuleValue(RuntimeValue):
+    name: str
+    exports: Dict[str, RuntimeValue]
+
+
+@dataclass
+class FutureValue(RuntimeValue):
+    fn: Callable[[], RuntimeValue]
+    _resolved: Optional[RuntimeValue] = None
+    _done: bool = False
+
+    def await_result(self) -> RuntimeValue:
+        if not self._done:
+            self._resolved = self.fn()
+            self._done = True
+        return self._resolved if self._resolved is not None else NoneValue()
 
 
 @dataclass
@@ -119,7 +152,7 @@ class Environment:
         self.functions[name] = func
 
     def define_struct(self, name: str, fields: List[Tuple]):
-        self.struct[name] = fields
+        self.structs[name] = fields
 
     def define_enum(self, name: str, variants: List[str]):
         self.enums[name] = variants
@@ -134,42 +167,67 @@ class Environment:
 class DimInterpreter:
     def __init__(self):
         self.global_env = Environment()
+        self._impl_methods: Dict[str, Dict[str, FunctionValue]] = {}
+        self._actors: Dict[str, ActorDef] = {}
         self._setup_builtins()
         self._current_env: Optional[Environment] = None
 
     def _setup_builtins(self):
-        # Built-in functions
-        self.global_env.define_function(
-            "print", FunctionValue("print", ["msg"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "println", FunctionValue("println", ["msg"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "abs", FunctionValue("abs", ["x"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "min", FunctionValue("min", ["a", "b"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "max", FunctionValue("max", ["a", "b"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "len", FunctionValue("len", ["x"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "range", FunctionValue("range", ["n"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "input", FunctionValue("input", ["prompt"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "read_file", FunctionValue("read_file", ["path"], [], self.global_env)
-        )
-        self.global_env.define_function(
-            "write_file",
-            FunctionValue("write_file", ["path", "content"], [], self.global_env),
-        )
+        builtin_sigs = [
+            ("print", ["msg"]),
+            ("println", ["msg"]),
+            ("input", ["prompt"]),
+            ("abs", ["x"]),
+            ("abs_f", ["x"]),
+            ("min", ["a", "b"]),
+            ("max", ["a", "b"]),
+            ("min_f", ["a", "b"]),
+            ("max_f", ["a", "b"]),
+            ("sqrt", ["x"]),
+            ("pow", ["base", "exp"]),
+            ("sin", ["x"]),
+            ("cos", ["x"]),
+            ("tan", ["x"]),
+            ("floor", ["x"]),
+            ("ceil", ["x"]),
+            ("round", ["x"]),
+            ("log", ["x"]),
+            ("log10", ["x"]),
+            ("exp", ["x"]),
+            ("PI", []),
+            ("E", []),
+            ("len", ["x"]),
+            ("range", ["n"]),
+            ("to_string", ["x"]),
+            ("panic", ["msg"]),
+            ("read_file", ["path"]),
+            ("write_file", ["path", "content"]),
+            ("append_file", ["path", "content"]),
+            ("file_exists", ["path"]),
+            ("is_file", ["path"]),
+            ("is_dir", ["path"]),
+            ("file_size", ["path"]),
+            ("remove_file", ["path"]),
+            ("rename_file", ["old_path", "new_path"]),
+            ("copy_file", ["src", "dest"]),
+            ("push", ["vec", "item"]),
+            ("pop", ["vec"]),
+            ("json_parse", ["s"]),
+            ("json_stringify", ["v"]),
+            ("json_stringify_pretty", ["v"]),
+            ("json_get", ["v", "key"]),
+            ("json_has_key", ["v", "key"]),
+            ("json_keys", ["v"]),
+            ("sha256", ["s"]),
+            ("hmac_sha256", ["key", "msg"]),
+            ("base64_encode", ["s"]),
+            ("base64_decode", ["s"]),
+            ("http_get", ["url"]),
+        ]
+        for bname, bparams in builtin_sigs:
+            self.global_env.define_function(
+                bname, FunctionValue(bname, bparams, [], self.global_env)
+            )
 
     def interpret(self, source: str, filename: str = "<input>") -> Any:
         tokens = Lexer(source, filename).tokenize()
@@ -192,9 +250,12 @@ class DimInterpreter:
             main_env = Environment(env)
             # Execute main function
             if isinstance(main_func, FunctionValue):
-                result = None
-                for stmt in main_func.body:
-                    result = self._execute_stmt(stmt, main_env)
+                result = NoneValue()
+                try:
+                    for stmt in main_func.body:
+                        result = self._execute_stmt(stmt, main_env)
+                except ReturnException as ret:
+                    result = ret.value
 
         return result
 
@@ -227,15 +288,19 @@ class DimInterpreter:
             return self._exec_impl(stmt, env)
         elif isinstance(stmt, PromptDef):
             return self._exec_prompt(stmt, env)
+        elif isinstance(stmt, ActorDef):
+            return self._exec_actor(stmt, env)
         elif isinstance(stmt, ImportStmt):
-            return NoneValue()
+            return self._exec_import(stmt, env)
         elif type(stmt).__name__ == "BreakStmt":
             raise BreakException()
         elif type(stmt).__name__ == "ContinueStmt":
             raise ContinueException()
         elif isinstance(stmt, ThrowStmt):
             raise RuntimeError(
-                str(self._eval_expr(stmt.expr, env) if stmt.expr else "Error")
+                self._to_string(self._eval_expr(stmt.expr, env))
+                if stmt.expr
+                else "Error"
             )
         elif isinstance(stmt, TryStmt):
             return self._exec_try(stmt, env)
@@ -243,11 +308,48 @@ class DimInterpreter:
             return NoneValue()
 
     def _exec_assign(self, stmt: AssignStmt, env: Environment) -> RuntimeValue:
-        value = self._eval_expr(stmt.value, env)
-        # Handle different target types
+        rhs = self._eval_expr(stmt.value, env)
+        op = getattr(stmt, "op", "=")
         if isinstance(stmt.target, Identifier):
-            env.define(stmt.target.name, value)
-        return value
+            if op != "=":
+                cur = env.get(stmt.target.name) or NumberValue(0, True)
+                rhs = self._apply_compound_op(op, cur, rhs)
+            if not env.assign(stmt.target.name, rhs):
+                env.define(stmt.target.name, rhs)
+        elif isinstance(stmt.target, MemberAccess):
+            obj = self._eval_expr(stmt.target.expr, env)
+            if isinstance(obj, StructValue):
+                if op != "=":
+                    cur = obj.fields.get(stmt.target.member, NumberValue(0, True))
+                    rhs = self._apply_compound_op(op, cur, rhs)
+                obj.fields[stmt.target.member] = rhs
+            elif isinstance(obj, ActorValue):
+                if op != "=":
+                    cur = obj.state.get(stmt.target.member, NumberValue(0, True))
+                    rhs = self._apply_compound_op(op, cur, rhs)
+                obj.state[stmt.target.member] = rhs
+        return rhs
+
+    def _apply_compound_op(
+        self, op: str, cur: RuntimeValue, rhs: RuntimeValue
+    ) -> RuntimeValue:
+        if isinstance(cur, NumberValue) and isinstance(rhs, NumberValue):
+            is_int = cur.is_int and rhs.is_int
+            if op == "+=":
+                return NumberValue(cur.value + rhs.value, is_int)
+            if op == "-=":
+                return NumberValue(cur.value - rhs.value, is_int)
+            if op == "*=":
+                return NumberValue(cur.value * rhs.value, is_int)
+            if op == "/=":
+                if is_int:
+                    return NumberValue(int(cur.value) // int(rhs.value), True)
+                return NumberValue(cur.value / rhs.value, False)
+            if op == "%=":
+                return NumberValue(cur.value % rhs.value, is_int)
+        if op == "+=" and isinstance(cur, StringValue) and isinstance(rhs, StringValue):
+            return StringValue(cur.value + rhs.value)
+        return rhs
 
     def _exec_let(self, stmt: LetStmt, env: Environment) -> RuntimeValue:
         value = self._eval_expr(stmt.value, env) if stmt.value else NoneValue()
@@ -262,16 +364,21 @@ class DimInterpreter:
         return func
 
     def _exec_return(self, stmt: ReturnStmt, env: Environment) -> RuntimeValue:
-        if stmt.value:
-            return self._eval_expr(stmt.value, env)
-        return NoneValue()
+        val = self._eval_expr(stmt.value, env) if stmt.value else NoneValue()
+        raise ReturnException(val)
 
     def _exec_if(self, stmt: IfStmt, env: Environment) -> RuntimeValue:
         cond = self._eval_expr(stmt.condition, env)
         if self._is_truthy(cond):
             for s in stmt.then_branch:
                 self._execute_stmt(s, env)
-        elif stmt.else_branch:
+            return NoneValue()
+        for elif_cond, elif_body in getattr(stmt, "elif_branches", []):
+            if self._is_truthy(self._eval_expr(elif_cond, env)):
+                for s in elif_body:
+                    self._execute_stmt(s, env)
+                return NoneValue()
+        if stmt.else_branch:
             for s in stmt.else_branch:
                 self._execute_stmt(s, env)
         return NoneValue()
@@ -289,10 +396,11 @@ class DimInterpreter:
 
     def _exec_for(self, stmt: ForStmt, env: Environment) -> RuntimeValue:
         iterable = self._eval_expr(stmt.iterable, env)
+        var_name = getattr(stmt, "iterator", None) or getattr(stmt, "variable", "_")
         if isinstance(iterable, ListValue):
             for item in iterable.elements:
                 inner_env = Environment(env)
-                inner_env.define(stmt.variable, item)
+                inner_env.define(var_name, item)
                 try:
                     for s in stmt.body:
                         self._execute_stmt(s, inner_env)
@@ -305,29 +413,63 @@ class DimInterpreter:
     def _exec_match(self, stmt: MatchStmt, env: Environment) -> RuntimeValue:
         value = self._eval_expr(stmt.expr, env)
         for arm in stmt.arms:
-            if self._match_pattern(arm.pattern, value, env):
+            arm_env = Environment(env)
+            if self._match_pattern(arm.pattern, value, arm_env):
+                if getattr(arm, "guard", None) is not None:
+                    if not self._is_truthy(self._eval_expr(arm.guard, arm_env)):
+                        continue
                 for s in arm.body:
-                    self._execute_stmt(s, env)
+                    self._execute_stmt(s, arm_env)
                 return NoneValue()
         return NoneValue()
 
     def _match_pattern(
-        self, pattern: Expression, value: RuntimeValue, env: Environment
+        self, pattern: Any, value: RuntimeValue, env: Environment
     ) -> bool:
-        if isinstance(pattern, WildcardPattern):
+        if pattern == "_" or type(pattern).__name__ == "WildcardPattern":
             return True
         if isinstance(pattern, Identifier):
             if pattern.name == "_":
                 return True
-            pat_val = self._eval_expr(pattern, env)
-            return self._equals(pat_val, value)
+            existing = env.get(pattern.name)
+            if existing is not None and not isinstance(existing, (FunctionValue, StructValue)):
+                return self._equals(existing, value)
+            env.define(pattern.name, value)
+            return True
         if isinstance(pattern, Literal):
             pat_val = self._eval_expr(pattern, env)
             return self._equals(pat_val, value)
+        if isinstance(pattern, Call) and isinstance(pattern.callee, Identifier):
+            if isinstance(value, EnumValue) and value.variant == pattern.callee.name:
+                if pattern.args and isinstance(pattern.args[0], Identifier):
+                    env.define(
+                        pattern.args[0].name,
+                        value.value if value.value is not None else NoneValue(),
+                    )
+                return True
+            return False
+        if isinstance(pattern, EnumVariant):
+            if isinstance(value, EnumValue) and value.variant == pattern.variant_name:
+                return True
+            return False
+        if isinstance(pattern, (int, float, str, bool)):
+            if isinstance(value, NumberValue) and isinstance(pattern, (int, float)):
+                return value.value == float(pattern)
+            if isinstance(value, StringValue) and isinstance(pattern, str):
+                return value.value == pattern
+            if isinstance(value, BoolValue) and isinstance(pattern, bool):
+                return value.value == pattern
+            return False
         return False
 
     def _exec_struct(self, stmt: StructDef, env: Environment) -> RuntimeValue:
-        env.structs[stmt.name] = [(f.name, f.typ) for f in stmt.fields]
+        fields = []
+        for f in stmt.fields:
+            if isinstance(f, tuple):
+                fields.append((f[0], f[1]))
+            else:
+                fields.append((f.name, getattr(f, "typ", None)))
+        env.structs[stmt.name] = fields
         return NoneValue()
 
     def _exec_enum(self, stmt: EnumDef, env: Environment) -> RuntimeValue:
@@ -339,6 +481,45 @@ class DimInterpreter:
         return NoneValue()
 
     def _exec_impl(self, stmt: ImplBlock, env: Environment) -> RuntimeValue:
+        methods = self._impl_methods.setdefault(stmt.name, {})
+        for m in stmt.methods:
+            methods[m.name] = FunctionValue(
+                m.name, [p.name for p in m.params], m.body, env, m.is_async
+            )
+        return NoneValue()
+
+    def _exec_actor(self, stmt: ActorDef, env: Environment) -> RuntimeValue:
+        self._actors[stmt.name] = stmt
+        env.define_function(
+            stmt.name, FunctionValue(stmt.name, [], [], env)
+        )
+        return NoneValue()
+
+    def _exec_import(self, stmt: ImportStmt, env: Environment) -> RuntimeValue:
+        path = getattr(stmt, "path", [])
+        alias = getattr(stmt, "alias", None) or (path[-1] if path else None)
+        if not path:
+            return NoneValue()
+        if path[0] == "std" and len(path) >= 2:
+            mod_name = path[1]
+            exports = self._build_std_module(mod_name, env)
+            if alias:
+                env.define(alias, ModuleValue(mod_name, exports))
+            return NoneValue()
+        # Local .dim module
+        rel = os.path.join(*path) + ".dim"
+        if os.path.exists(rel):
+            with open(rel, "r", encoding="utf-8") as f:
+                src = f.read()
+            mod_env = Environment(self.global_env)
+            tokens = Lexer(src, rel).tokenize()
+            prog = Parser(tokens, src, rel).parse_program()
+            for s in prog.statements:
+                self._execute_stmt(s, mod_env)
+            for k, v in mod_env.functions.items():
+                env.define_function(k, v)
+            for k, v in mod_env.variables.items():
+                env.define(k, v)
         return NoneValue()
 
     def _exec_prompt(self, stmt: PromptDef, env: Environment) -> RuntimeValue:
@@ -361,17 +542,20 @@ class DimInterpreter:
 
     def _exec_try(self, stmt: TryStmt, env: Environment) -> RuntimeValue:
         try:
-            for s in stmt.try_body:
+            for s in stmt.body:
                 self._execute_stmt(s, env)
+        except ReturnException:
+            raise
         except Exception as e:
-            if stmt.catch_body:
+            for c in stmt.catches:
                 catch_env = Environment(env)
-                if stmt.exception_name:
-                    catch_env.define(stmt.exception_name, StringValue(str(e)))
-                for s in stmt.catch_body:
+                if c.param:
+                    catch_env.define(c.param, StringValue(str(e)))
+                for s in c.body:
                     self._execute_stmt(s, catch_env)
+                break
         finally:
-            if stmt.finally_body:
+            if getattr(stmt, "finally_body", None):
                 for s in stmt.finally_body:
                     self._execute_stmt(s, env)
         return NoneValue()
@@ -402,10 +586,17 @@ class DimInterpreter:
             return self._eval_closure(expr, env)
         elif isinstance(expr, ListLiteral):
             return self._eval_list(expr, env)
+        elif isinstance(expr, TupleLiteral):
+            return self._eval_tuple(expr, env)
         elif isinstance(expr, BorrowExpr):
             return self._eval_borrow(expr, env)
         elif isinstance(expr, UnwrapExpr):
             return self._eval_unwrap(expr, env)
+        elif isinstance(expr, AwaitExpr):
+            val = self._eval_expr(expr.expr, env)
+            if isinstance(val, FutureValue):
+                return val.await_result()
+            return val
         else:
             return NoneValue()
 
@@ -518,60 +709,61 @@ class DimInterpreter:
         # Built-in functions
         if isinstance(callee, FunctionValue):
             func = callee
-            if func.name == "print" or func.name == "println":
-                msg = args[0] if args else NoneValue()
-                s = self._to_string(msg)
-                print(s)
-                return NoneValue()
-            elif func.name == "abs":
-                if isinstance(args[0], NumberValue):
-                    return NumberValue(abs(args[0].value), args[0].is_int)
-            elif func.name == "min":
-                if isinstance(args[0], NumberValue) and isinstance(
-                    args[1], NumberValue
-                ):
-                    return NumberValue(min(args[0].value, args[1].value))
-            elif func.name == "max":
-                if isinstance(args[0], NumberValue) and isinstance(
-                    args[1], NumberValue
-                ):
-                    return NumberValue(max(args[0].value, args[1].value))
-            elif func.name == "len":
-                if isinstance(args[0], ListValue):
-                    return NumberValue(len(args[0].elements), True)
-                elif isinstance(args[0], StringValue):
-                    return NumberValue(len(args[0].value), True)
-            elif func.name == "range":
-                n = int(args[0].value) if isinstance(args[0], NumberValue) else 0
-                return ListValue([NumberValue(i, True) for i in range(n)])
-            elif func.name == "input":
-                prompt = self._to_string(args[0]) if args else ""
-                return StringValue(input(prompt))
-            elif func.name == "read_file":
-                try:
-                    with open(self._to_string(args[0]), "r") as f:
-                        return StringValue(f.read())
-                except:
-                    return StringValue("")
-            elif func.name == "write_file":
-                try:
-                    with open(self._to_string(args[0]), "w") as f:
-                        f.write(self._to_string(args[1]))
-                except:
-                    pass
-                return NoneValue()
+            builtin_res = self._try_call_builtin(func.name, args)
+            if builtin_res is not None:
+                return builtin_res
 
-            # User-defined function
-            call_env = Environment(func.env)
-            for i, param_name in enumerate(func.params):
+            # Actor constructor
+            if func.name in self._actors:
+                adef = self._actors[func.name]
+                state: Dict[str, RuntimeValue] = {}
+                for fitem in getattr(adef, "fields", []):
+                    if isinstance(fitem, tuple) and len(fitem) == 3:
+                        fname, _, fdefault = fitem
+                        state[fname] = (
+                            self._eval_expr(fdefault, env) if fdefault else NoneValue()
+                        )
+                    elif isinstance(fitem, LetStmt):
+                        state[fitem.name] = (
+                            self._eval_expr(fitem.value, env) if fitem.value else NoneValue()
+                        )
+                handlers: Dict[str, FunctionValue] = {}
+                for h in adef.handlers:
+                    handlers[h.name] = FunctionValue(
+                        h.name, [p.name for p in h.params], h.body, env, h.is_async
+                    )
+                return ActorValue(adef.name, state, handlers)
+
+            def _run_user_fn() -> RuntimeValue:
+                call_env = Environment(func.env)
+                for i, param_name in enumerate(func.params):
+                    if i < len(args):
+                        call_env.define(param_name, args[i])
+                res: RuntimeValue = NoneValue()
+                try:
+                    for stmt in func.body:
+                        res = self._execute_stmt(stmt, call_env)
+                except ReturnException as ret:
+                    return ret.value
+                return res
+
+            if func.is_async:
+                return FutureValue(_run_user_fn)
+            return _run_user_fn()
+
+        # Closure call
+        if isinstance(callee, ClosureValue):
+            call_env = Environment(callee.env)
+            for i, param_name in enumerate(callee.params):
                 if i < len(args):
                     call_env.define(param_name, args[i])
-
-            result = NoneValue()
-            for stmt in func.body:
-                result = self._execute_stmt(stmt, call_env)
-
-            return result
+            res: RuntimeValue = NoneValue()
+            try:
+                for stmt in callee.body:
+                    res = self._execute_stmt(stmt, call_env)
+            except ReturnException as ret:
+                return ret.value
+            return res
 
         # Struct constructor
         if isinstance(callee, StructValue):
@@ -641,7 +833,8 @@ class DimInterpreter:
             return StringValue(f"error: {e}")
 
     def _eval_index(self, expr: IndexAccess, env: Environment) -> RuntimeValue:
-        obj = self._eval_expr(expr.object, env)
+        target_expr = getattr(expr, "expr", None) or getattr(expr, "object", None)
+        obj = self._eval_expr(target_expr, env)
         index = self._eval_expr(expr.index, env)
 
         if isinstance(obj, ListValue) and isinstance(index, NumberValue):
@@ -658,6 +851,13 @@ class DimInterpreter:
 
     def _eval_member(self, expr: MemberAccess, env: Environment) -> RuntimeValue:
         obj = self._eval_expr(expr.expr, env)
+
+        if isinstance(obj, StructValue):
+            return obj.fields.get(expr.member, NoneValue())
+        if isinstance(obj, ActorValue):
+            return obj.state.get(expr.member, NoneValue())
+        if isinstance(obj, ModuleValue):
+            return obj.exports.get(expr.member, NoneValue())
 
         # String methods
         if isinstance(obj, StringValue):
@@ -763,6 +963,49 @@ class DimInterpreter:
     def _eval_method_call(self, expr: MethodCall, env: Environment) -> RuntimeValue:
         obj = self._eval_expr(expr.receiver, env)
         args = [self._eval_expr(arg, env) for arg in expr.args]
+
+        if isinstance(obj, ModuleValue):
+            fn = obj.exports.get(expr.method)
+            if isinstance(fn, FunctionValue):
+                res = self._try_call_builtin(fn.name, args)
+                if res is not None:
+                    return res
+            return NoneValue()
+
+        if isinstance(obj, ActorValue):
+            handler = obj.handlers.get(expr.method)
+            if handler is not None:
+                call_env = Environment(handler.env)
+                call_env.define("self", obj)
+                for i, pname in enumerate(handler.params):
+                    if pname != "self" and i < len(args):
+                        call_env.define(pname, args[i])
+                res: RuntimeValue = NoneValue()
+                try:
+                    for s in handler.body:
+                        res = self._execute_stmt(s, call_env)
+                except ReturnException as ret:
+                    return ret.value
+                return res
+            return NoneValue()
+
+        if isinstance(obj, StructValue):
+            methods = self._impl_methods.get(obj.name, {})
+            m = methods.get(expr.method)
+            if m is not None:
+                call_env = Environment(m.env)
+                call_env.define("self", obj)
+                non_self = [p for p in m.params if p != "self"]
+                for i, pname in enumerate(non_self):
+                    if i < len(args):
+                        call_env.define(pname, args[i])
+                res = NoneValue()
+                try:
+                    for s in m.body:
+                        res = self._execute_stmt(s, call_env)
+                except ReturnException as ret:
+                    return ret.value
+                return res
 
         # Temporarily store the first arg for methods that use env.get("_method_arg")
         if args:
@@ -890,10 +1133,14 @@ class DimInterpreter:
         return NoneValue()
 
     def _eval_struct(self, expr: StructConstruct, env: Environment) -> RuntimeValue:
-        name = expr.name
-        fields = {}
-        for field in expr.fields:
-            fields[field.name] = self._eval_expr(field.value, env)
+        name = getattr(expr, "struct_name", None) or getattr(expr, "name", "")
+        fields: Dict[str, RuntimeValue] = {}
+        raw_args = getattr(expr, "args", None) or getattr(expr, "fields", [])
+        for item in raw_args:
+            if isinstance(item, tuple) and len(item) == 2:
+                fields[item[0]] = self._eval_expr(item[1], env)
+            elif hasattr(item, "name") and hasattr(item, "value"):
+                fields[item.name] = self._eval_expr(item.value, env)
         return StructValue(name, fields)
 
     def _eval_enum_variant(self, expr: EnumVariant, env: Environment) -> RuntimeValue:
@@ -1000,6 +1247,221 @@ class DimInterpreter:
                 return f"{val.name}::{val.variant}({self._to_string(val.value)})"
             return f"{val.name}::{val.variant}"
         return str(val)
+
+    def _py_to_runtime(self, obj: Any) -> RuntimeValue:
+        if obj is None:
+            return EnumValue("JsonValue", "Null")
+        if isinstance(obj, bool):
+            return BoolValue(obj)
+        if isinstance(obj, (int, float)):
+            return NumberValue(float(obj), isinstance(obj, int))
+        if isinstance(obj, str):
+            return StringValue(obj)
+        if isinstance(obj, list):
+            return ListValue([self._py_to_runtime(x) for x in obj])
+        if isinstance(obj, dict):
+            return StructValue("JsonObject", {str(k): self._py_to_runtime(v) for k, v in obj.items()})
+        return StringValue(str(obj))
+
+    def _runtime_to_py(self, val: RuntimeValue) -> Any:
+        if isinstance(val, NoneValue):
+            return None
+        if isinstance(val, BoolValue):
+            return val.value
+        if isinstance(val, NumberValue):
+            return int(val.value) if val.is_int else val.value
+        if isinstance(val, StringValue):
+            return val.value
+        if isinstance(val, ListValue):
+            return [self._runtime_to_py(e) for e in val.elements]
+        if isinstance(val, StructValue):
+            return {k: self._runtime_to_py(v) for k, v in val.fields.items()}
+        if isinstance(val, EnumValue):
+            if val.variant == "Null":
+                return None
+            return self._runtime_to_py(val.value) if val.value is not None else val.variant
+        return str(val)
+
+    def _try_call_builtin(
+        self, name: str, args: List[RuntimeValue]
+    ) -> Optional[RuntimeValue]:
+        if name in ("print", "println"):
+            msg = args[0] if args else NoneValue()
+            print(self._to_string(msg))
+            return NoneValue()
+        if name == "to_string":
+            return StringValue(self._to_string(args[0]) if args else "")
+        if name == "panic":
+            raise RuntimeError(self._to_string(args[0]) if args else "panic")
+        if name in ("abs", "abs_f") and args and isinstance(args[0], NumberValue):
+            return NumberValue(abs(args[0].value), args[0].is_int and name == "abs")
+        if name in ("min", "min_f") and len(args) >= 2 and isinstance(args[0], NumberValue) and isinstance(args[1], NumberValue):
+            return NumberValue(min(args[0].value, args[1].value), args[0].is_int and args[1].is_int and name == "min")
+        if name in ("max", "max_f") and len(args) >= 2 and isinstance(args[0], NumberValue) and isinstance(args[1], NumberValue):
+            return NumberValue(max(args[0].value, args[1].value), args[0].is_int and args[1].is_int and name == "max")
+        if name == "sqrt" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.sqrt(args[0].value), False)
+        if name == "pow" and len(args) >= 2 and isinstance(args[0], NumberValue) and isinstance(args[1], NumberValue):
+            return NumberValue(_py_math.pow(args[0].value, args[1].value), False)
+        if name == "sin" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.sin(args[0].value), False)
+        if name == "cos" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.cos(args[0].value), False)
+        if name == "tan" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.tan(args[0].value), False)
+        if name == "floor" and args and isinstance(args[0], NumberValue):
+            return NumberValue(float(_py_math.floor(args[0].value)), False)
+        if name == "ceil" and args and isinstance(args[0], NumberValue):
+            return NumberValue(float(_py_math.ceil(args[0].value)), False)
+        if name == "round" and args and isinstance(args[0], NumberValue):
+            return NumberValue(float(round(args[0].value)), False)
+        if name == "log" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.log(args[0].value), False)
+        if name == "log10" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.log10(args[0].value), False)
+        if name == "exp" and args and isinstance(args[0], NumberValue):
+            return NumberValue(_py_math.exp(args[0].value), False)
+        if name == "PI":
+            return NumberValue(_py_math.pi, False)
+        if name == "E":
+            return NumberValue(_py_math.e, False)
+        if name == "len" and args:
+            if isinstance(args[0], ListValue):
+                return NumberValue(len(args[0].elements), True)
+            if isinstance(args[0], StringValue):
+                return NumberValue(len(args[0].value), True)
+        if name == "range" and args and isinstance(args[0], NumberValue):
+            return ListValue([NumberValue(i, True) for i in range(int(args[0].value))])
+        if name == "input":
+            prompt = self._to_string(args[0]) if args else ""
+            return StringValue(input(prompt))
+        if name == "push" and len(args) >= 2 and isinstance(args[0], ListValue):
+            args[0].elements.append(args[1])
+            return NoneValue()
+        if name == "pop" and args and isinstance(args[0], ListValue):
+            return args[0].elements.pop() if args[0].elements else NoneValue()
+        if name == "read_file" and args:
+            try:
+                with open(self._to_string(args[0]), "r", encoding="utf-8") as f:
+                    return StringValue(f.read())
+            except OSError:
+                return StringValue("")
+        if name == "write_file" and len(args) >= 2:
+            with open(self._to_string(args[0]), "w", encoding="utf-8") as f:
+                f.write(self._to_string(args[1]))
+            return NoneValue()
+        if name == "append_file" and len(args) >= 2:
+            with open(self._to_string(args[0]), "a", encoding="utf-8") as f:
+                f.write(self._to_string(args[1]))
+            return NoneValue()
+        if name == "file_exists" and args:
+            return BoolValue(os.path.exists(self._to_string(args[0])))
+        if name == "is_file" and args:
+            return BoolValue(os.path.isfile(self._to_string(args[0])))
+        if name == "is_dir" and args:
+            return BoolValue(os.path.isdir(self._to_string(args[0])))
+        if name == "file_size" and args:
+            try:
+                return NumberValue(float(os.path.getsize(self._to_string(args[0]))), True)
+            except OSError:
+                return NumberValue(0, True)
+        if name == "remove_file" and args:
+            try:
+                os.remove(self._to_string(args[0]))
+            except OSError:
+                pass
+            return NoneValue()
+        if name == "rename_file" and len(args) >= 2:
+            os.rename(self._to_string(args[0]), self._to_string(args[1]))
+            return NoneValue()
+        if name == "copy_file" and len(args) >= 2:
+            _py_shutil.copy2(self._to_string(args[0]), self._to_string(args[1]))
+            return NoneValue()
+        if name == "json_parse" and args:
+            try:
+                return self._py_to_runtime(_py_json.loads(self._to_string(args[0])))
+            except Exception:
+                return EnumValue("JsonValue", "Null")
+        if name == "json_stringify" and args:
+            return StringValue(_py_json.dumps(self._runtime_to_py(args[0])))
+        if name == "json_stringify_pretty" and args:
+            return StringValue(_py_json.dumps(self._runtime_to_py(args[0]), indent=2))
+        if name == "json_get" and len(args) >= 2 and isinstance(args[0], StructValue):
+            return args[0].fields.get(self._to_string(args[1]), NoneValue())
+        if name == "json_has_key" and len(args) >= 2 and isinstance(args[0], StructValue):
+            return BoolValue(self._to_string(args[1]) in args[0].fields)
+        if name == "json_keys" and args and isinstance(args[0], StructValue):
+            return ListValue([StringValue(k) for k in args[0].fields.keys()])
+        if name == "sha256" and args:
+            return StringValue(_py_hashlib.sha256(self._to_string(args[0]).encode("utf-8")).hexdigest())
+        if name == "hmac_sha256" and len(args) >= 2:
+            return StringValue(_py_hmac.new(
+                self._to_string(args[0]).encode("utf-8"),
+                self._to_string(args[1]).encode("utf-8"),
+                _py_hashlib.sha256,
+            ).hexdigest())
+        if name == "base64_encode" and args:
+            return StringValue(_py_base64.b64encode(self._to_string(args[0]).encode("utf-8")).decode("ascii"))
+        if name == "base64_decode" and args:
+            return StringValue(_py_base64.b64decode(self._to_string(args[0]).encode("ascii")).decode("utf-8", errors="replace"))
+        if name == "http_get" and args:
+            import urllib.request
+            try:
+                with urllib.request.urlopen(self._to_string(args[0]), timeout=10) as resp:
+                    return StringValue(resp.read().decode("utf-8", errors="replace"))
+            except Exception as e:
+                return StringValue(f"error: {e}")
+        return None
+
+    def _build_std_module(
+        self, mod_name: str, env: Environment
+    ) -> Dict[str, RuntimeValue]:
+        alias_map = {
+            "io": {
+                "print": "print", "println": "println", "input": "input",
+                "read_file": "read_file", "write_file": "write_file",
+                "file_exists": "file_exists",
+            },
+            "file": {
+                "read": "read_file", "write": "write_file",
+                "append": "append_file", "exists": "file_exists",
+                "is_file": "is_file", "is_dir": "is_dir",
+                "size": "file_size", "remove": "remove_file",
+                "rename": "rename_file", "copy": "copy_file",
+            },
+            "math": {
+                "abs": "abs", "abs_f": "abs_f", "min": "min", "max": "max",
+                "min_f": "min_f", "max_f": "max_f", "pow": "pow", "sqrt": "sqrt",
+                "sin": "sin", "cos": "cos", "tan": "tan", "floor": "floor",
+                "ceil": "ceil", "round": "round", "log": "log", "log10": "log10",
+                "exp": "exp", "PI": "PI", "E": "E",
+            },
+            "json": {
+                "parse": "json_parse", "stringify": "json_stringify",
+                "stringify_pretty": "json_stringify_pretty",
+                "get": "json_get", "has_key": "json_has_key", "keys": "json_keys",
+            },
+            "crypto": {
+                "sha256": "sha256", "hmac_sha256": "hmac_sha256",
+                "base64_encode": "base64_encode", "base64_decode": "base64_decode",
+            },
+            "vec": {
+                "push": "push", "pop": "pop",
+            },
+        }
+        exports: Dict[str, RuntimeValue] = {}
+        mapping = alias_map.get(mod_name, {})
+        for export_name, builtin_name in mapping.items():
+            fn = self.global_env.get(builtin_name)
+            if isinstance(fn, FunctionValue):
+                exports[export_name] = fn
+                env.define_function(export_name, fn)
+        return exports
+
+
+class ReturnException(Exception):
+    def __init__(self, value: RuntimeValue):
+        self.value = value
 
 
 class BreakException(Exception):

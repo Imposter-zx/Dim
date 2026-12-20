@@ -223,6 +223,45 @@ class TypeChecker:
         self.env.define(Symbol("abs", FunctionType([I32], I32)))
         self.env.define(Symbol("min", FunctionType([I32, I32], I32)))
         self.env.define(Symbol("max", FunctionType([I32, I32], I32)))
+        # Core runtime / stdlib builtins
+        _builtin_fns = {
+            "println": FunctionType([GenericType("T", [])], UNIT),
+            "to_string": FunctionType([GenericType("T", [])], STR),
+            "input": FunctionType([STR], STR),
+            "read_file": FunctionType([STR], STR),
+            "write_file": FunctionType([STR, STR], UNIT),
+            "append_file": FunctionType([STR, STR], UNIT),
+            "file_exists": FunctionType([STR], BOOL),
+            "is_file": FunctionType([STR], BOOL),
+            "is_dir": FunctionType([STR], BOOL),
+            "file_size": FunctionType([STR], I64),
+            "remove_file": FunctionType([STR], UNIT),
+            "rename_file": FunctionType([STR, STR], UNIT),
+            "copy_file": FunctionType([STR, STR], UNIT),
+            "sqrt": FunctionType([F64], F64),
+            "pow": FunctionType([F64, F64], F64),
+            "sin": FunctionType([F64], F64),
+            "cos": FunctionType([F64], F64),
+            "tan": FunctionType([F64], F64),
+            "floor": FunctionType([F64], F64),
+            "ceil": FunctionType([F64], F64),
+            "round": FunctionType([F64], F64),
+            "log": FunctionType([F64], F64),
+            "log10": FunctionType([F64], F64),
+            "exp": FunctionType([F64], F64),
+            "push": FunctionType([GenericType("T", []), GenericType("U", [])], UNIT),
+            "pop": FunctionType([GenericType("T", [])], GenericType("U", [])),
+            "sha256": FunctionType([STR], STR),
+            "hmac_sha256": FunctionType([STR, STR], STR),
+            "base64_encode": FunctionType([STR], STR),
+            "base64_decode": FunctionType([STR], STR),
+            "json_parse": FunctionType([STR], GenericType("JsonValue", [])),
+            "json_stringify": FunctionType([GenericType("T", [])], STR),
+            "json_stringify_pretty": FunctionType([GenericType("T", [])], STR),
+            "http_get": FunctionType([STR], STR),
+        }
+        for bname, bty in _builtin_fns.items():
+            self.env.define(Symbol(bname, bty))
         self._structs: Dict[str, StructDef] = {}
         self._enums: Dict[str, EnumDef] = {}
         self._traits: Dict[str, TraitDef] = {}
@@ -698,12 +737,14 @@ class TypeChecker:
         if isinstance(expr, EnumVariant):
             enum_def = self._enums.get(expr.enum_name)
             if enum_def:
+                found = False
                 variant_types = None
                 for vname, vtypes in enum_def.variants:
                     if vname == expr.variant_name:
+                        found = True
                         variant_types = vtypes
                         break
-                if variant_types is None:
+                if not found:
                     self.diag.error(
                         "E0020",
                         f"Enum `{expr.enum_name}` has no variant `{expr.variant_name}`",

@@ -1,61 +1,67 @@
 # std/math.dim — Math utilities for Dim
 
-fn abs(x: i32) -> i32:
-    if x < 0 { return -x }
+fn abs_i(x: i32) -> i32:
+    if x < 0:
+        return -x
     return x
 
 fn abs_f(x: f64) -> f64:
-    if x < 0.0 { return -x }
+    if x < 0.0:
+        return -x
     return x
 
-fn min(a: i32, b: i32) -> i32:
-    if a < b { return a }
+fn min_i(a: i32, b: i32) -> i32:
+    if a < b:
+        return a
     return b
 
-fn max(a: i32, b: i32) -> i32:
-    if a > b { return a }
+fn max_i(a: i32, b: i32) -> i32:
+    if a > b:
+        return a
     return b
 
 fn min_f(a: f64, b: f64) -> f64:
-    if a < b { return a }
+    if a < b:
+        return a
     return b
 
 fn max_f(a: f64, b: f64) -> f64:
-    if a > b { return a }
+    if a > b:
+        return a
     return b
 
-fn pow(base: f64, exp: f64) -> f64:
-    return 0.0
+fn power(base: f64, e: f64) -> f64:
+    return pow(base, e)
 
-fn sqrt(x: f64) -> f64:
-    return 0.0
+fn square_root(x: f64) -> f64:
+    return sqrt(x)
 
-fn sin(x: f64) -> f64:
-    return 0.0
+fn sine(x: f64) -> f64:
+    return sin(x)
 
-fn cos(x: f64) -> f64:
-    return 0.0
+fn cosine(x: f64) -> f64:
+    return cos(x)
 
-fn tan(x: f64) -> f64:
-    return 0.0
+fn tangent(x: f64) -> f64:
+    return tan(x)
 
-fn floor(x: f64) -> f64:
-    return 0.0
+fn floor_f(x: f64) -> f64:
+    return floor(x)
 
-fn ceil(x: f64) -> f64:
-    return 0.0
+fn ceil_f(x: f64) -> f64:
+    return ceil(x)
 
-fn round(x: f64) -> f64:
-    return 0.0
+fn round_f(x: f64) -> f64:
+    return round(x)
 
-fn log(x: f64) -> f64:
-    return 0.0
+fn ln(x: f64) -> f64:
+    return log(x)
 
-fn log10(x: f64) -> f64:
-    return 0.0
+fn log_base10(x: f64) -> f64:
+    return log10(x)
 
-fn exp(x: f64) -> f64:
-    return 0.0
+fn exp_f(x: f64) -> f64:
+    return exp(x)
 
 fn PI() -> f64:
     return 3.141592653589793

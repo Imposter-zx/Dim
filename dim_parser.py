@@ -249,6 +249,8 @@ class Parser:
         self._skip_newlines()
         start = self._start_span()
 
+        if self._check_kw("fn") or self._check_kw("async"):
+            return self._parse_function()
         if self._check_kw("let"):
             return self._parse_let()
         if self._check_kw("return"):
@@ -461,14 +463,7 @@ class Parser:
             self._advance()
         self._expect_kw("fn")
         name = self._expect(TokenType.IDENTIFIER).value
-        generics: List[str] = []
-        if self._check(TokenType.LBRACKET):
-            self._advance()
-            while not self._check(TokenType.RBRACKET):
-                generics.append(self._expect(TokenType.IDENTIFIER).value)
-                if not self._match(TokenType.COMMA):
-                    break
-            self._expect(TokenType.RBRACKET)
+        generics: List[str] = self._parse_generic_params()
         self._expect(TokenType.LPAREN)
         params = self._parse_params()
         self._expect(TokenType.RPAREN)
@@ -493,10 +488,17 @@ class Parser:
         while not self._check(TokenType.RPAREN) and not self._check(TokenType.EOF):
             p_start = self._start_span()
             is_mut = bool(self._match_kw("mut"))
-            name = self._expect(TokenType.IDENTIFIER).value
-            self._expect(TokenType.COLON)
-            ty = self._parse_type()
-            params.append(Param(name, ty, is_mut, span=self._end_span(p_start)))
+            if self._check_kw("self"):
+                self._advance()
+                ty = None
+                if self._match(TokenType.COLON):
+                    ty = self._parse_type()
+                params.append(Param("self", ty, is_mut, span=self._end_span(p_start)))
+            else:
+                name = self._expect(TokenType.IDENTIFIER).value
+                self._expect(TokenType.COLON)
+                ty = self._parse_type()
+                params.append(Param(name, ty, is_mut, span=self._end_span(p_start)))
             if not self._match(TokenType.COMMA):
                 break
         return params
@@ -593,14 +595,7 @@ class Parser:
         start = self._start_span()
         self._expect_kw("fn")
         name = self._expect(TokenType.IDENTIFIER).value
-        generics: List[str] = []
-        if self._check(TokenType.LBRACKET):
-            self._advance()
-            while not self._check(TokenType.RBRACKET):
-                generics.append(self._expect(TokenType.IDENTIFIER).value)
-                if not self._match(TokenType.COMMA):
-                    break
-            self._expect(TokenType.RBRACKET)
+        generics: List[str] = self._parse_generic_params()
         self._expect(TokenType.LPAREN)
         params = self._parse_params()
         self._expect(TokenType.RPAREN)
@@ -679,8 +674,9 @@ class Parser:
         handlers: List[FunctionDef] = []
         while not self._check(TokenType.DEDENT) and not self._check(TokenType.EOF):
             self._skip_newlines()
-            if self._check(TokenType.DEDENT):
+            if self._check(TokenType.DEDENT) or self._check(TokenType.EOF):
                 break
+            before = self.pos
             if self._check_kw("receive"):
                 self._advance()
                 # 're-parse as a function'
@@ -700,6 +696,7 @@ class Parser:
                     )
                 )
             else:
+                self._match_kw("let")
                 fname = self._expect(TokenType.IDENTIFIER).value
                 self._expect(TokenType.COLON)
                 ftype = self._parse_type()
@@ -709,6 +706,8 @@ class Parser:
                     default = self._parse_expression()
                 fields.append((fname, ftype, default))
                 self._skip_newlines()
+            if self.pos == before:
+                self._advance()
         self._match(TokenType.DEDENT)
         return ActorDef(name, fields, handlers, span=self._end_span(start))
 
@@ -753,18 +752,37 @@ class Parser:
             is_mut = bool(self._match_kw("mut"))
             inner = self._parse_type()
             return RefType(inner, is_mut)
+        # [T] list/array type
+        if self._check(TokenType.LBRACKET):
+            self._advance()
+            elem = self._parse_type()
+            self._expect(TokenType.RBRACKET)
+            return TensorType(elem, [])
+        # (T1, T2, ...) tuple type
+        if self._check(TokenType.LPAREN):
+            self._advance()
+            elems: List[Type] = []
+            while not self._check(TokenType.RPAREN) and not self._check(TokenType.EOF):
+                elems.append(self._parse_type())
+                if not self._match(TokenType.COMMA):
+                    break
+            self._expect(TokenType.RPAREN)
+            return GenericType("tuple", elems)
         if not self._check(TokenType.IDENTIFIER):
             return UnknownType()
         name = self._advance().value
-        # Generic: Name[T, U]
-        if self._check(TokenType.LBRACKET):
+        # Generic: Name[T, U] or Name<T, U>
+        if self._check(TokenType.LBRACKET) or self._check(TokenType.LT):
+            close_tok = (
+                TokenType.RBRACKET if self._check(TokenType.LBRACKET) else TokenType.GT
+            )
             self._advance()
             args: List[Type] = []
-            while not self._check(TokenType.RBRACKET):
+            while not self._check(close_tok) and not self._check(TokenType.EOF):
                 args.append(self._parse_type())
                 if not self._match(TokenType.COMMA):
                     break
-            self._expect(TokenType.RBRACKET)
+            self._expect(close_tok)
             if name == "Tensor" and args:
                 shape: List[Optional[int]] = []
                 return TensorType(args[0] if args else PrimType(PrimKind.F32), shape)
@@ -1000,6 +1018,10 @@ class Parser:
         if tok.kind == TokenType.KEYWORD and tok.value == "none":
             self._advance()
             return Literal(None, span=tok.span)
+
+        if tok.kind == TokenType.KEYWORD and tok.value == "self":
+            self._advance()
+            return Identifier("self", span=tok.span)
 
         if tok.kind == TokenType.IDENTIFIER:
             self._advance()

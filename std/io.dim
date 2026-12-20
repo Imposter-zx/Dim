@@ -1,19 +1,22 @@
 # std/io.dim — I/O utilities for Dim
 
-fn print(msg: str) -> unit:
+fn print_msg(msg: str) -> unit:
+    print(msg)
     return none
 
-fn println(msg: str) -> unit:
+fn println_msg(msg: str) -> unit:
+    println(msg)
     return none
 
-fn input(p: str) -> str:
-    return ""
+fn read_line(p: str) -> str:
+    return input(p)
 
-fn read_file(path: str) -> str:
-    return ""
+fn read_all(path: str) -> str:
+    return read_file(path)
 
-fn write_file(path: str, content: str) -> unit:
+fn write_all(path: str, content: str) -> unit:
+    write_file(path, content)
     return none
 
-fn file_exists(path: str) -> bool:
-    return false
+fn exists(path: str) -> bool:
+    return file_exists(path)

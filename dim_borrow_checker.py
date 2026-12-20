@@ -330,9 +330,13 @@ class BorrowChecker:
                         self._check_place_read(arg.place, state, emit)
                     else:
                         self._check_move(local, state, emit)
+            if term.dest is not None:
+                state.move_state[term.dest.local.index] = MoveState.Owned
         elif isinstance(term, PromptCall):
             if isinstance(term.input, PlaceOperand):
                 self._check_place_read(term.input.place, state, emit)
+            if term.dest is not None:
+                state.move_state[term.dest.local.index] = MoveState.Owned
 
         # Retire loans whose borrowed local is not live after this block
         live_after = live_out.get(bb.id, set())

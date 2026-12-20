@@ -4,6 +4,7 @@
 
 import os
 import json
+import shutil
 import subprocess
 from typing import Optional, List, Dict, Any
 from pathlib import Path
@@ -111,7 +112,8 @@ fn main() -> unit:
         )
         os.makedirs(output_dir, exist_ok=True)
 
-        output_exe = os.path.join(output_dir, f"{self.config.name}.exe")
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        output_exe = os.path.join(output_dir, f"{self.config.name}{exe_suffix}")
 
         return self._compile(main_file, output_exe, build_info)
 
@@ -180,26 +182,57 @@ fn main() -> unit:
                 ll_path = f.name
 
             runtime_path = os.path.join(
-                os.path.dirname(__file__), "runtime", "dim_runtime.c"
+                os.path.dirname(os.path.abspath(__file__)), "runtime", "dim_runtime.c"
             )
 
-            result = subprocess.run(
-                ["clang", f"-O{opt_level}", "-o", output_file, ll_path, runtime_path],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=120,
+            clang_bin = shutil.which("clang")
+            if clang_bin:
+                cmd = [clang_bin, f"-O{opt_level}", "-o", output_file, ll_path]
+                if os.path.exists(runtime_path):
+                    cmd.extend([runtime_path, "-lm"])
+                result = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=120,
+                )
+                if os.path.exists(ll_path):
+                    os.unlink(ll_path)
+                if result.returncode != 0:
+                    print("  Compilation failed:")
+                    print(result.stderr)
+                    return False
+                print(f"  Built: {output_file}")
+                return True
+
+            # Fallback to llc + gcc if clang is unavailable
+            llc_bin = shutil.which("llc")
+            gcc_bin = shutil.which("gcc")
+            if llc_bin and gcc_bin:
+                from dim_native_codegen import NativeCodegen
+                try:
+                    codegen = NativeCodegen(ll_path, output_file)
+                    out = codegen.compile()
+                    if os.path.exists(ll_path):
+                        os.unlink(ll_path)
+                    if out:
+                        print(f"  Built: {output_file}")
+                        return True
+                except Exception as e:
+                    if os.path.exists(ll_path):
+                        os.unlink(ll_path)
+                    print(f"  Compilation failed: {e}")
+                    return False
+
+            if os.path.exists(ll_path):
+                os.unlink(ll_path)
+            print(
+                "  Error: No native LLVM/C toolchain found (`clang` or `llc`+`gcc`).\n"
+                "  Install LLVM/Clang to build native executables, or run with:\n"
+                f"    python dim_cli.py run --interpreter {input_file}"
             )
-
-            os.unlink(ll_path)
-
-            if result.returncode != 0:
-                print("  Compilation failed:")
-                print(result.stderr)
-                return False
-
-            print(f"  Built: {output_file}")
-            return True
+            return False
 
         except Exception as e:
             print(f"  Build error: {e}")
@@ -217,7 +250,8 @@ fn main() -> unit:
         target = self.config.target if self.config else "native"
         build_info = BUILD_TARGETS.get(target, BUILD_TARGETS["native"])
         output_dir = build_info.get("output", "target/debug")
-        exe_name = f"{self.config.name}.exe" if self.config else "main.exe"
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        exe_name = f"{self.config.name}{exe_suffix}" if self.config else f"main{exe_suffix}"
         output_exe = os.path.join(self.project_dir, output_dir, exe_name)
 
         if not os.path.exists(output_exe):
@@ -229,7 +263,7 @@ fn main() -> unit:
 
         result = subprocess.run(
             [output_exe] + (args or []),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True
         )
 
         if result.stdout:

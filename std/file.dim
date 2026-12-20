@@ -1,31 +1,36 @@
 # std/file.dim — File I/O utilities for Dim
 
 fn read(path: str) -> str:
-    return ""
+    return read_file(path)
 
 fn write(path: str, content: str) -> unit:
+    write_file(path, content)
     return none
 
 fn append(path: str, content: str) -> unit:
+    append_file(path, content)
     return none
 
 fn exists(path: str) -> bool:
-    return false
+    return file_exists(path)
 
 fn is_file(path: str) -> bool:
-    return false
+    return is_file(path)
 
 fn is_dir(path: str) -> bool:
-    return false
+    return is_dir(path)
 
 fn size(path: str) -> i64:
-    return 0
+    return file_size(path)
 
 fn remove(path: str) -> unit:
+    remove_file(path)
     return none
 
 fn rename(old_path: str, new_path: str) -> unit:
+    rename_file(old_path, new_path)
     return none
 
 fn copy(src: str, dest: str) -> unit:
+    copy_file(src, dest)
     return none
