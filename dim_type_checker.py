@@ -472,6 +472,8 @@ class TypeChecker:
                 self.env.pop()
 
         elif isinstance(stmt, FunctionDef):
+            if stmt.resolved_fn_type is None:
+                self._hoist(stmt)
             self.env.push()
             old_ret = self._current_fn_return
             old_caps = self.current_capabilities
@@ -541,7 +543,12 @@ class TypeChecker:
             if stmt.value:
                 ret_ty = self.infer(stmt.value)
                 if self._current_fn_return:
-                    self.env.unify(ret_ty, self._current_fn_return, stmt.span)
+                    if not self.env.unify(ret_ty, self._current_fn_return, stmt.span):
+                        self.diag.error(
+                            "E0030",
+                            f"Return type mismatch: expected `{self._current_fn_return}`, got `{ret_ty}`",
+                            stmt.span,
+                        )
 
         elif isinstance(stmt, ExprStmt):
             self.infer(stmt.expr)

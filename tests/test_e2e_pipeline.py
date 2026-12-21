@@ -226,6 +226,7 @@ class TestCLICommands:
             assert res.returncode == 0, f"{cmd} failed: {res.stderr}"
 
     def test_cli_build_wasm_ir(self, tmp_path):
+        import shutil
         out_ll = str(tmp_path / "out.wasm.ll")
         res = subprocess.run(
             [sys.executable, "dim_cli.py", "build", "--wasm", "examples/functions.dim", "-o", out_ll],
@@ -234,8 +235,12 @@ class TestCLICommands:
             stderr=subprocess.PIPE,
             universal_newlines=True,
         )
-        assert res.returncode == 0, res.stderr
         assert os.path.exists(out_ll)
         with open(out_ll, "r", encoding="utf-8") as f:
             ir = f.read()
         assert "wasm32" in ir
+        if shutil.which("clang"):
+            assert res.returncode == 0, res.stderr
+        else:
+            assert res.returncode == 1
+            assert "WASM binary generation failed" in res.stderr

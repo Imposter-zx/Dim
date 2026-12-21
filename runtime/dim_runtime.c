@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 
 // ============================================================================
 // Memory Allocation
@@ -87,6 +88,82 @@ void dim_runtime_panic(const char* message) {
     fprintf(stderr, "Dim: panic: %s\n", message ? message : "unknown error");
     exit(1);
 }
+
+// ============================================================================
+// File I/O Operations
+// ============================================================================
+
+char* dim_runtime_read_file(const char* path) {
+    if (!path) {
+        char* empty = (char*)dim_alloc(1);
+        empty[0] = '\0';
+        return empty;
+    }
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        char* empty = (char*)dim_alloc(1);
+        empty[0] = '\0';
+        return empty;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) sz = 0;
+    char* buf = (char*)dim_alloc((size_t)sz + 1);
+    size_t read_n = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+    buf[read_n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+void dim_runtime_write_file(const char* path, const char* content) {
+    if (!path) return;
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    if (content) {
+        fwrite(content, 1, strlen(content), f);
+    }
+    fclose(f);
+}
+
+int8_t dim_runtime_file_exists(const char* path) {
+    if (!path) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+// ============================================================================
+// Math Operations
+// ============================================================================
+
+int32_t dim_runtime_abs_i32(int32_t x) {
+    return x < 0 ? -x : x;
+}
+
+int32_t dim_runtime_min_i32(int32_t a, int32_t b) {
+    return a < b ? a : b;
+}
+
+int32_t dim_runtime_max_i32(int32_t a, int32_t b) {
+    return a > b ? a : b;
+}
+
+double dim_runtime_sin(double x) { return sin(x); }
+double dim_runtime_cos(double x) { return cos(x); }
+double dim_runtime_tan(double x) { return tan(x); }
+double dim_runtime_sqrt(double x) { return sqrt(x); }
+double dim_runtime_pow(double base, double exp_v) { return pow(base, exp_v); }
+double dim_runtime_log(double x) { return log(x); }
+double dim_runtime_log10(double x) { return log10(x); }
+double dim_runtime_exp(double x) { return exp(x); }
+double dim_runtime_floor(double x) { return floor(x); }
+double dim_runtime_ceil(double x) { return ceil(x); }
+double dim_runtime_round(double x) { return round(x); }
+double dim_runtime_fabs(double x) { return fabs(x); }
+double dim_runtime_PI(void) { return 3.14159265358979323846; }
+double dim_runtime_E(void) { return 2.71828182845904523536; }
 
 // ============================================================================
 // String Operations
@@ -397,8 +474,6 @@ void dim_gc_collect(void) {
 // Concurrency (Thread Pool)
 // ============================================================================
 
-#include <pthread.h>
-
 typedef struct {
     void* (*func)(void*);
     void* arg;
@@ -408,9 +483,121 @@ typedef struct {
 static DimTask dim_task_queue[256];
 static int32_t dim_task_queue_head = 0;
 static int32_t dim_task_queue_tail = 0;
+static volatile int32_t dim_shutdown = 0;
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static CRITICAL_SECTION dim_task_cs;
+static CONDITION_VARIABLE dim_task_cv;
+static INIT_ONCE dim_task_init_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK dim_task_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&dim_task_cs);
+    InitializeConditionVariable(&dim_task_cv);
+    return TRUE;
+}
+
+static void dim_task_ensure_init(void) {
+    InitOnceExecuteOnce(&dim_task_init_once, dim_task_init_cb, NULL, NULL);
+}
+
+static DWORD WINAPI dim_thread_worker_win(LPVOID arg) {
+    (void)arg;
+    dim_task_ensure_init();
+    while (!dim_shutdown) {
+        EnterCriticalSection(&dim_task_cs);
+        while (dim_task_queue_head == dim_task_queue_tail && !dim_shutdown) {
+            SleepConditionVariableCS(&dim_task_cv, &dim_task_cs, INFINITE);
+        }
+        if (dim_shutdown) {
+            LeaveCriticalSection(&dim_task_cs);
+            break;
+        }
+        DimTask task = dim_task_queue[dim_task_queue_head % 256];
+        dim_task_queue_head++;
+        LeaveCriticalSection(&dim_task_cs);
+        if (task.func) {
+            task.func(task.arg);
+        }
+    }
+    return 0;
+}
+
+int32_t dim_thread_pool_init(int32_t num_threads) {
+    static HANDLE threads[16];
+    dim_task_ensure_init();
+    dim_shutdown = 0;
+    for (int i = 0; i < num_threads && i < 16; i++) {
+        threads[i] = CreateThread(NULL, 0, dim_thread_worker_win, NULL, 0, NULL);
+    }
+    return num_threads;
+}
+
+void dim_thread_pool_submit(void* (*func)(void*), void* arg) {
+    dim_task_ensure_init();
+    EnterCriticalSection(&dim_task_cs);
+    dim_task_queue[dim_task_queue_tail % 256].func = func;
+    dim_task_queue[dim_task_queue_tail % 256].arg = arg;
+    dim_task_queue_tail++;
+    WakeConditionVariable(&dim_task_cv);
+    LeaveCriticalSection(&dim_task_cs);
+}
+
+void dim_thread_pool_shutdown(void) {
+    dim_task_ensure_init();
+    EnterCriticalSection(&dim_task_cs);
+    dim_shutdown = 1;
+    WakeAllConditionVariable(&dim_task_cv);
+    LeaveCriticalSection(&dim_task_cs);
+}
+
+// ============================================================================
+// Async/Await Support
+// ============================================================================
+
+typedef struct {
+    void* result;
+    int32_t ready;
+    CRITICAL_SECTION mutex;
+    CONDITION_VARIABLE cond;
+} DimFuture;
+
+DimFuture* dim_future_new(void) {
+    DimFuture* f = (DimFuture*)malloc(sizeof(DimFuture));
+    if (!f) return NULL;
+    f->result = NULL;
+    f->ready = 0;
+    InitializeCriticalSection(&f->mutex);
+    InitializeConditionVariable(&f->cond);
+    return f;
+}
+
+void dim_future_await(DimFuture* f) {
+    if (!f) return;
+    EnterCriticalSection(&f->mutex);
+    while (!f->ready) {
+        SleepConditionVariableCS(&f->cond, &f->mutex, INFINITE);
+    }
+    LeaveCriticalSection(&f->mutex);
+}
+
+void dim_future_resolve(DimFuture* f, void* result) {
+    if (!f) return;
+    EnterCriticalSection(&f->mutex);
+    f->result = result;
+    f->ready = 1;
+    WakeConditionVariable(&f->cond);
+    LeaveCriticalSection(&f->mutex);
+}
+
+#else
+#include <pthread.h>
+
 static pthread_mutex_t dim_task_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dim_task_cond = PTHREAD_COND_INITIALIZER;
-static int32_t dim_shutdown = 0;
 
 void* dim_thread_worker(void* arg) {
     (void)arg;
@@ -468,6 +655,7 @@ typedef struct {
 
 DimFuture* dim_future_new(void) {
     DimFuture* f = (DimFuture*)malloc(sizeof(DimFuture));
+    if (!f) return NULL;
     f->result = NULL;
     f->ready = 0;
     pthread_mutex_init(&f->mutex, NULL);
@@ -476,6 +664,7 @@ DimFuture* dim_future_new(void) {
 }
 
 void dim_future_await(DimFuture* f) {
+    if (!f) return;
     pthread_mutex_lock(&f->mutex);
     while (!f->ready) {
         pthread_cond_wait(&f->cond, &f->mutex);
@@ -484,12 +673,14 @@ void dim_future_await(DimFuture* f) {
 }
 
 void dim_future_resolve(DimFuture* f, void* result) {
+    if (!f) return;
     pthread_mutex_lock(&f->mutex);
     f->result = result;
     f->ready = 1;
     pthread_cond_signal(&f->cond);
     pthread_mutex_unlock(&f->mutex);
 }
+#endif
 
 // ============================================================================
 // AI/ML Runtime

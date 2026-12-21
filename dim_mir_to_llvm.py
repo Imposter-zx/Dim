@@ -130,9 +130,6 @@ class LLVMGenerator:
         self._output = fn_body_lines
 
         for fn in module.functions:
-            self._gen_function_decl(fn)
-        self._output.append("")
-        for fn in module.functions:
             self._gen_function(fn)
 
         header = [
@@ -285,6 +282,24 @@ class LLVMGenerator:
             llty = self._type_to_llvm(stmt.place.local.ty)
             self._output.append(f"  ; drop {slot} ({llty})")
 
+    def _operand_llty(self, op: Any, default: str = "i32") -> str:
+        if isinstance(op, PlaceOperand):
+            ty = self._type_to_llvm(op.place.local.ty)
+            return ty if ty != "void" else default
+        if isinstance(op, BorrowOperand):
+            return "ptr"
+        if isinstance(op, ConstOperand):
+            ty = self._type_to_llvm(getattr(op, "ty", None))
+            if ty != "void":
+                return ty
+            if isinstance(op.value, bool):
+                return "i1"
+            if isinstance(op.value, float):
+                return "double"
+            if isinstance(op.value, str):
+                return "ptr"
+        return default
+
     def _gen_terminator(self, term: Terminator, ret_ty: Any):
         if isinstance(term, Return):
             ret_ll = self._type_to_llvm(ret_ty)
@@ -307,9 +322,7 @@ class LLVMGenerator:
         elif isinstance(term, MIRCall):
             args_parts: List[str] = []
             for a in term.args:
-                a_ty = self._type_to_llvm(getattr(a, "ty", None))
-                if a_ty == "void":
-                    a_ty = "i32"
+                a_ty = self._operand_llty(a, "i32")
                 a_val = self._op_to_llvm(a, a_ty)
                 args_parts.append(f"{a_ty} {a_val}")
             call_sig = ", ".join(args_parts)
@@ -499,18 +512,17 @@ class LLVMGenerator:
         if isinstance(rval, RuntimeCallRValue):
             args_parts: List[str] = []
             for a in rval.args:
-                a_ty = self._type_to_llvm(getattr(a, "ty", None))
-                if a_ty == "void":
-                    a_ty = "ptr"
+                a_ty = self._operand_llty(a, "ptr")
                 args_parts.append(f"{a_ty} {self._op_to_llvm(a, a_ty)}")
             call_sig = ", ".join(args_parts)
+            mapped_name = STDLIB_RUNTIME_MAP.get(rval.func_name, rval.func_name)
             ret_llty = self._type_to_llvm(rval.result_ty)
             if ret_llty == "void":
-                self._output.append(f"  call void @{rval.func_name}({call_sig})")
+                self._output.append(f"  call void @{mapped_name}({call_sig})")
                 return None, "void"
             tmp = self._fresh_tmp()
             self._output.append(
-                f"  {tmp} = call {ret_llty} @{rval.func_name}({call_sig})"
+                f"  {tmp} = call {ret_llty} @{mapped_name}({call_sig})"
             )
             return tmp, ret_llty
 
