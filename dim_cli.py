@@ -204,6 +204,9 @@ def cmd_build(args):
         res = generate_wasm(module, wasm_out)
         if res:
             print(f"  WASM binary: {res}")
+        else:
+            print("  WASM binary generation failed.", file=sys.stderr)
+            sys.exit(1)
 
     native = getattr(args, "native", False)
     if native:
@@ -215,9 +218,11 @@ def cmd_build(args):
             if binary:
                 print(f"  Native binary: {binary}")
             else:
-                print("  (Install LLVM tools for native binaries)")
+                print("  (Install LLVM tools for native binaries)", file=sys.stderr)
+                sys.exit(1)
         except Exception as e:
-            print(f"  Native compilation skipped: {e}")
+            print(f"  Native compilation failed: {e}", file=sys.stderr)
+            sys.exit(1)
 
 
 def cmd_test(args):

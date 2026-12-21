@@ -340,6 +340,7 @@ class LoweringPass:
                     cur_else.terminator = Goto(merge_bb.id)
 
             mir_fn.blocks.append(merge_bb)
+            cont = merge_bb
 
         elif isinstance(stmt, WhileStmt):
             cond_bb = self._new_block()
@@ -366,6 +367,7 @@ class LoweringPass:
 
             mir_fn.blocks.append(merge_bb)
             self._loop_stack.pop()
+            cont = merge_bb
 
         elif isinstance(stmt, ForStmt):
             iter_val, _ = self.lower_expr(stmt.iterable, bb)
@@ -718,7 +720,9 @@ class LoweringPass:
         if isinstance(rval, UseRValue):
             return rval.operand
         if isinstance(rval, BinOpRValue):
-            temp = self._new_temp(I32)
+            bool_ops = ("==", "!=", "<", ">", "<=", ">=", "and", "or", "&&", "||")
+            tmp_ty = BOOL if rval.op in bool_ops else I32
+            temp = self._new_temp(tmp_ty)
             bb.stmts.append(Assign(Place(temp), rval))
             return PlaceOperand(Place(temp))
         if isinstance(rval, TensorRValue):

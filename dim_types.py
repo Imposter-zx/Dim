@@ -225,7 +225,9 @@ BUILTIN_TYPES = {
     "bool": BOOL,
     "str": STR,
     "Unit": UNIT,
+    "unit": UNIT,
     "Never": NEVER,
+    "never": NEVER,
 }
 
 

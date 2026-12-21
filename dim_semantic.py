@@ -84,6 +84,8 @@ class SemanticAnalyzer:
                 self._tools[s.name] = tool
                 granted_caps: Set[Capability] = set()
                 for perm in tool.permissions:
+                    if not isinstance(perm, str):
+                        continue
                     cap = perm.split("(")[0]
                     if cap in cap_map:
                         granted_caps.add(cap_map[cap])
@@ -188,6 +190,8 @@ class SemanticAnalyzer:
                 self._check_stmt_caps(s)
             if stmt.tool:
                 for perm in stmt.tool.permissions:
+                    if not isinstance(perm, str):
+                        continue
                     cap = perm.split("(")[0]
                     if cap not in self.KNOWN_CAPABILITIES:
                         self.diag.error(
