@@ -1,5 +1,7 @@
 # Dim Language Technical Specification (v0.2)
 
+> **Implementation Status:** This specification describes both implemented features and long-term design goals. For verified, evidence-based implementation status, see [`docs/COMPILER_VERIFICATION_REPORT.md`](docs/COMPILER_VERIFICATION_REPORT.md) and [`docs/NATIVE_TOOLCHAIN_VALIDATION.md`](docs/NATIVE_TOOLCHAIN_VALIDATION.md). In particular, MLIR/GPU autodiff, Z3/SMT `verify:` blocks, JS interop, green threads, and self-hosting (`bootstrap/`) are **not yet implemented**.
+
 ## 1. Introduction
 
 Dim is a statically-compiled, high-performance programming language designed to bridge the gap between Python's ergonomic developer experience and C++'s system-level control. It treats AI/ML and Security as first-class citizens, providing native constructs for LLM integration and hardware-accelerated tensor computations.

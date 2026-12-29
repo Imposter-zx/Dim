@@ -2,7 +2,7 @@
 
 These examples demonstrate the "working" ergonomics and technical depth of the Dim language.
 
-> **Status:** Phase 2 complete. Core language features implemented. See `test.dim` for working examples.
+> **Status:** Design / specification examples illustrating target ergonomics. Several constructs shown below (`verify:` SMT blocks, `extern "js"`, `Tensor` autodiff, `std.net`) are **not yet implemented**. For runnable, tested programs, see [`examples/`](examples/), [`tests/e2e/hello.dim`](tests/e2e/hello.dim), and [`tests/test_e2e_pipeline.py`](tests/test_e2e_pipeline.py).
 
 ## 1. Systems & Security: Secure Packet Parser
 

@@ -2,7 +2,7 @@
 
 Design a statically-compiled, high-performance language that unifies Python ergonomics with C/C++ performance, featuring first-class AI and ML support.
 
-> **Implementation Status:** Phase 2 complete — lexer, parser, type checker, MIR, borrow checker, LLVM codegen all implemented in Python. 35 tests passing.
+> **Implementation Status:** Active prototype — Python compiler pipeline (lexer, parser, macro/security passes, HM type checker, MIR lowering, dataflow borrow checker, LLVM IR emitter, Win32/POSIX C runtime) and tree-walking interpreter. **124/124** pytest tests (Python 3.6.8 & 3.11) and **78/78** `dim_tests.py` passing. Formal LLVM IR verification and native `.exe` execution require installing LLVM/Clang. See [`docs/COMPILER_VERIFICATION_REPORT.md`](docs/COMPILER_VERIFICATION_REPORT.md) and [`docs/NATIVE_TOOLCHAIN_VALIDATION.md`](docs/NATIVE_TOOLCHAIN_VALIDATION.md).
 
 ## Proposed Design Sections
 

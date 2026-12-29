@@ -5,7 +5,7 @@ A VS Code extension providing syntax highlighting and language support for the D
 ## Features
 
 - Syntax highlighting for `.dim` files
-- Comment support (line `//` and block `/* */`)
+- Comment support (`#` line comments)
 - Bracket matching and auto-closing
 - Smart indentation for blocks (fn, if, match, for, while, etc.)
 - Number literal highlighting (decimal, hex, binary, octal)

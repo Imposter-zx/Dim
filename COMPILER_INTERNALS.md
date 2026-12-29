@@ -4,18 +4,19 @@ This document provides an in-depth look at the Dim compiler's architecture and i
 
 ## Overview
 
-The Dim compiler is a multi-phase compiler written in Python 3.6.8+. It follows a traditional compiler pipeline:
+The Dim compiler is a multi-phase compiler written in Python (tested on Python 3.6.8 and 3.11; CI runs on Python 3.11 and 3.12). It follows a traditional compiler pipeline:
 
 ```
 Source (.dim)
     ↓ Lexer (dim_lexer.py)
     ↓ Parser (dim_parser.py)
     ↓ AST
-    ↓ Semantic Analysis (dim_semantic.py)
+    ↓ Macro Expansion & Security/Taint Pass (dim_macro.py, dim_security.py, dim_semantic.py)
     ↓ Type Checker (dim_type_checker.py)
     ↓ MIR (dim_mir_lowering.py)
     ↓ Borrow Checker (dim_borrow_checker.py)
     ↓ LLVM IR (dim_mir_to_llvm.py)
+    ↓ C Runtime Linking (runtime/dim_runtime.c — 58/58 symbols, Win32 & POSIX)
 ```
 
 ## Phase 1: Lexer

@@ -6,8 +6,10 @@ Thank you for your interest in contributing to the Dim programming language!
 
 ### Prerequisites
 
-- Python 3.6.8 or later
+- Python 3.11 or 3.12 recommended (compatibility also tested on Python 3.6.8)
 - Git
+- Optional for native/WASM linking: LLVM/Clang (`winget install --id LLVM.LLVM --exact` on Windows)
+- Optional for compiling `runtime/dim_runtime.c`: MSVC 2022 (`cl.exe`), Clang, or GCC
 
 ### Clone and Setup
 
@@ -19,10 +21,13 @@ cd Dim
 ### Running Tests
 
 ```bash
-# Run full pytest suite (100 tests)
-python -m pytest -v
+# Run full pytest suite (124 tests)
+python -m pytest tests/ -q
 
-# Run all built-in tests
+# Verify on Python 3.11
+py -3.11 -m pytest tests/ -q
+
+# Run all built-in tests (78 tests)
 python dim_tests.py
 
 # Run tests by tag
