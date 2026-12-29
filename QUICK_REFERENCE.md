@@ -2,6 +2,8 @@
 
 A quick reference guide for the Dim programming language.
 
+> **Note:** For verified implementation status (what runs in the compiler vs interpreter vs planned spec features), see [`docs/COMPILER_VERIFICATION_REPORT.md`](docs/COMPILER_VERIFICATION_REPORT.md).
+
 ---
 
 ## Comments

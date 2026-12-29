@@ -2,7 +2,7 @@
 
 **Dim** is a next-generation, statically-compiled programming language designed to bridge ergonomic developer experience with systems-level control — with **AI/ML**, **memory safety**, and **security** as first-class language features.
 
-> **Status:** Active Prototype (v0.2 Compiler + Interpreter) — Implemented in Python; `bootstrap/` self-hosting is experimental and incomplete.
+> **Status:** Active Prototype (v0.2 Compiler + Interpreter) — Written in Python. `124/124` pytest tests (Python 3.6.8 & 3.11), `78/78` `dim_tests.py`, and `58/58` C runtime symbols compiled with MSVC 2022. Formal LLVM IR verification, native `.exe` execution, and `.wasm` binaries require installing LLVM/Clang (`winget install --id LLVM.LLVM --exact`). See [`docs/COMPILER_VERIFICATION_REPORT.md`](docs/COMPILER_VERIFICATION_REPORT.md) and [`docs/NATIVE_TOOLCHAIN_VALIDATION.md`](docs/NATIVE_TOOLCHAIN_VALIDATION.md).
 
 ---
 
@@ -41,13 +41,13 @@
 | LSP Server                  | 🚧 Prototype (`dim_lsp.py`)                    |
 | Debugger                    | 🚧 Prototype (`dim_debugger.py`)               |
 | Test Framework              | ✅ Working (`dim_test.py`, `tests/`)           |
-| Build System                | ✅ Working (`dim_build.py`)                    |
+| Build System                | ✅ Working (`dim_build.py` — `clang` / `llc`+`gcc` fallback) |
 | Macro System                | ✅ AST expansion wired in `dim_semantic.py` (`dim_macro.py`) |
 | Security Analysis           | ✅ Taint + capability checks (`dim_security.py`, `dim_semantic.py`) |
-| Memory Management (RC + GC) | 🚧 C runtime (`runtime/dim_runtime.c`)         |
-| Concurrency (Threads/Future)| 🚧 Stubbed/experimental                        |
+| Memory Management (RC + GC) | 🚧 C runtime (`runtime/dim_runtime.c` — 58/58 symbols, Win32/POSIX) |
+| Concurrency (Threads/Future)| 🚧 Win32 & POSIX runtime primitives; interpreter `FutureValue` |
 | Self-Hosting (`bootstrap/`) | ⚠️ Experimental / incomplete (not self-hosting) |
-| Test Suite                  | ✅ 115 pytest tests (`tests/`) / 78 in `dim_tests.py` |
+| Test Suite                  | ✅ 124 pytest tests (`tests/`) / 78 in `dim_tests.py` |
 
 ---
 
@@ -216,7 +216,8 @@ dim build hello.dim
 # Run test suite
 python dim_cli.py test
 python dim_cli.py test --tag lexer   # filter by category
-python -m pytest -v                  # full pytest suite (115 tests)
+python -m pytest tests/ -v           # full pytest suite (124 tests)
+py -3.11 -m pytest tests/ -q         # verify on Python 3.11
 
 # Package manager
 dim pkg init mypkg
@@ -275,17 +276,21 @@ dim/                      — Dim source root
 │   ├── runtime/dim_runtime.c         — C runtime (native)
 │   └── runtime/dim_runtime_wasm.c   — C runtime (WASM)
 ├── Stdlib
-│   ├── std/io.dim    — I/O utilities
-│   ├── std/vec.dim   — Vector/array utilities
-│   ├── std/math.dim  — Math functions
-│   ├── std/str.dim   — String utilities
-│   ├── std/file.dim  — File I/O
-│   └── std/json.dim  — JSON utilities
+│   ├── std/io.dim     — I/O utilities
+│   ├── std/vec.dim    — Vector/array utilities
+│   ├── std/math.dim   — Math functions
+│   ├── std/str.dim    — String utilities
+│   ├── std/file.dim   — File I/O
+│   ├── std/json.dim   — JSON types & helpers
+│   └── std/crypto.dim — Hashing & base64 encoding
 ├── Tests & Docs
 │   ├── dim_tests.py          — 78 compiler & interpreter tests
 │   ├── tests/
-│   │   ├── test_dim_suite.py     — pytest bridge for dim_tests.py
-│   │   └── test_borrow_checker.py — 22 MIR borrow checker unit tests
+│   │   ├── test_dim_suite.py          — pytest bridge for dim_tests.py (78 tests)
+│   │   ├── test_borrow_checker.py     — 22 MIR borrow checker unit tests
+│   │   ├── test_e2e_pipeline.py       — 15 E2E pipeline, CLI & app tests
+│   │   ├── test_verification_audit.py — 9 LLVM IR & negative diagnostic regressions
+│   │   └── e2e/hello.dim              — End-to-end hello world fixture
 │   └── examples/             — Example .dim files
 │       ├── functions.dim
 │       ├── control_flow.dim
@@ -296,13 +301,15 @@ dim/                      — Dim source root
 │       ├── ffi.dim
 │       └── test_example.dim
 └── Documentation
-    ├── README.md             — This file
-    ├── CHANGELOG.md          — Version history
-    ├── CONTRIBUTING.md       — Contribution guide
-    ├── LICENSE.md            — MIT License
-    ├── COMPILER_INTERNALS.md — Compiler internals
-    ├── QUICK_REFERENCE.md    — Language quick reference
-    └── dim_specification.md   — Language specification
+    ├── README.md                          — This file
+    ├── CHANGELOG.md                       — Version history
+    ├── CONTRIBUTING.md                    — Contribution guide
+    ├── LICENSE.md                         — MIT License
+    ├── COMPILER_INTERNALS.md              — Compiler internals
+    ├── QUICK_REFERENCE.md                 — Language quick reference
+    ├── dim_specification.md               — Language specification
+    ├── docs/COMPILER_VERIFICATION_REPORT.md — Independent audit report
+    └── docs/NATIVE_TOOLCHAIN_VALIDATION.md  — Windows toolchain validation report
 ```
 
 ---

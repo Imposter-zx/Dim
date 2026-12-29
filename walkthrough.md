@@ -2,7 +2,7 @@
 
 I have designed the **Dim** programming language, a high-performance, statically-compiled language that unifies Pythonic ergonomics with C-level systems capabilities and first-class AI support.
 
-**Current Status:** Active prototype — Full compiler pipeline (lexer → parser → semantic/macro/security → HM type checker → MIR → borrow checker → LLVM IR) and tree-walking interpreter implemented, with 100 passing pytest tests (`tests/`) and 78 passing tests in `dim_tests.py`.
+**Current Status:** Active prototype — Full Python compiler pipeline (lexer → parser → macro/security passes → HM type checker → MIR → borrow checker → LLVM IR), Win32/POSIX C runtime (`58/58` symbols, MSVC 2022 `EXIT=0`), and tree-walking interpreter. Verified with **124/124** pytest tests (Python 3.6.8 & 3.11) and **78/78** `dim_tests.py`. See [`docs/COMPILER_VERIFICATION_REPORT.md`](docs/COMPILER_VERIFICATION_REPORT.md) and [`docs/NATIVE_TOOLCHAIN_VALIDATION.md`](docs/NATIVE_TOOLCHAIN_VALIDATION.md).
 
 ## Key Features Overview
 

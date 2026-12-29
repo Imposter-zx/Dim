@@ -2,7 +2,7 @@
 
 This document illustrates how Dim code is lowered through various IR levels to achieve high performance and hardware specialized execution.
 
-> **Note:** The actual implementation is in `dim_mir_to_llvm.py`. This document shows the conceptual lowering process.
+> **Note:** This document illustrates the *conceptual* lowering pipeline. The actual implementation lowers `AST → MIR (dim_mir_lowering.py) → LLVM IR (dim_mir_to_llvm.py)` using opaque pointers (`ptr`), entry-block `alloca` slots, and `runtime/dim_runtime.c` (58/58 symbols, Win32 & POSIX). MLIR lowering is planned future work.
 
 ## 1. Source Code (Dim)
 

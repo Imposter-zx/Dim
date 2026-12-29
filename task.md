@@ -40,6 +40,15 @@
 
 - [x] Implement MIR (Mid-Level IR) with SSA locals and BasicBlocks
 - [x] Implement AST → MIR lowering pass
-- [x] Implement Borrow Checker (Polonius-inspired)
-- [x] Implement LLVM IR codegen (x86_64)
-- [x] Implement @tool decorator parsing
+- [x] Implement Borrow Checker (Polonius-inspired worklist dataflow + Copy/Move)
+- [x] Implement LLVM IR codegen (opaque `ptr`, entry `alloca` SSA)
+- [x] Implement @tool decorator parsing & capability/taint checks
+
+## Phase 6: Independent Verification & Native Toolchain Prep [IN PROGRESS]
+
+- [x] Complete independent compiler audit (`docs/COMPILER_VERIFICATION_REPORT.md`)
+- [x] Repair 9 compiler/IR/CLI defects and add `tests/test_verification_audit.py`
+- [x] Add Win32 thread-pool/future support + 20 missing runtime symbols to `runtime/dim_runtime.c` (58/58 symbols, MSVC 2022 `EXIT=0`)
+- [x] Pass `124/124` pytest (Python 3.6.8 & 3.11) and `78/78` `dim_tests.py`
+- [ ] Install LLVM/Clang and formally verify IR (`llvm-as`, `opt -passes=verify`) and native `.exe` execution
+- [ ] Complete WASM binary validation and Z3/SMT `verify:` backend
